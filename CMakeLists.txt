@@ -1,0 +1,43 @@
+cmake_minimum_required(VERSION 3.20)
+project(TomasuloStarter LANGUAGES C)
+
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+function(enable_warnings target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4)
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endfunction()
+
+add_library(tomasulo_core
+    src/parser.c src/isa.c src/sim.c src/tomasulo.c
+    src/memory.c src/cache.c src/branch.c src/pipeline.c)
+target_include_directories(tomasulo_core PUBLIC include)
+enable_warnings(tomasulo_core)
+
+add_executable(tomasulo_cli src/main.c)
+target_link_libraries(tomasulo_cli PRIVATE tomasulo_core)
+enable_warnings(tomasulo_cli)
+
+if(WIN32)
+    add_executable(tomasulo_gui WIN32 src/gui_win32.c)
+    target_link_libraries(tomasulo_gui PRIVATE tomasulo_core comdlg32 gdi32)
+    enable_warnings(tomasulo_gui)
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(starter_tests tests/starter_tests.c)
+    target_link_libraries(starter_tests PRIVATE tomasulo_core)
+    enable_warnings(starter_tests)
+    add_test(NAME starter_core COMMAND starter_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/examples/arithmetic.asm"
+        "${CMAKE_CURRENT_SOURCE_DIR}/examples/project_loop.asm")
+    add_test(NAME starter_cli COMMAND tomasulo_cli
+        "${CMAKE_CURRENT_SOURCE_DIR}/examples/arithmetic.asm")
+    set_tests_properties(starter_cli PROPERTIES PASS_REGULAR_EXPRESSION "R2 = 12")
+endif()

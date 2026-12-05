@@ -55,22 +55,78 @@ static void write_back(SimState *sim)
     sim->eligible_cycle[i] = 0;
 }
 
+static bool is_arithmetic_unit (UnitKind unit)
+{
+     if (unit == STATION_INT || unit == STATION_FP_ADD || unit == STATION_FP_MUL) {
+         return true;
+     }
+     return false;
+}
+
+static bool operands_ready(const Instruction *instruction, const SlotView *slot)
+{
+    if (instruction == NULL || slot == NULL)
+        return false;
+
+     for (size_t j = 0; j < 2; ++j) {
+        /* This source is unused by the instruction. */
+        if (instruction->src[j].bank == REG_NONE)
+            continue;
+        
+         /* This source is still waiting or has no value. */
+        if (slot->operand[j].producer != NO_INSTRUCTION_ID ||
+            slot->operand[j].value.kind == VALUE_NONE)
+            return false;
+    }
+    return true;
+}
+
 static bool execute_instructions(SimState *sim, SimError *error)
 {
-    size_t i = sim->integer_start;
-    SlotView *slot = &sim->slots[i];
-    if (slot->status == SLOT_WAITING && sim->eligible_cycle[i] <= sim->snapshot.cycle) {
-        slot->status = SLOT_EXECUTING;
-        slot_event(sim, EVENT_EXEC_START, slot);
+    /* Check every station. */
+    for (size_t i = 0; i < sim->slot_count; ++i) {
+        SlotView *slot = &sim->slots[i];
+
+        /* Skip branch stations and memory buffers. */
+        if (!is_arithmetic_unit(slot->unit))
+            continue;
+
+        /* Check whether this waiting instruction can start now. */
+        if (slot->status == SLOT_WAITING &&
+            sim->eligible_cycle[i] <= sim->snapshot.cycle) {
+
+            const Instruction *instruction = &sim->program[slot->pc];
+
+            /* Start only when all required input values are ready. */
+            if (operands_ready(instruction, slot)) {
+                slot->status = SLOT_EXECUTING;
+                slot_event(sim, EVENT_EXEC_START, slot);
+            }
+        }
+
+        /* Skip this station if it is not executing. */
+        if (slot->status != SLOT_EXECUTING)
+            continue;
+
+        const Instruction *instruction = &sim->program[slot->pc];
+
+        /* Count one execution cycle, including the start cycle. */
+        if (--slot->execution_cycles_left == 0) {
+
+            /* Calculate the result and save it for write-back. */
+            if (!isa_alu(instruction,
+                         slot->operand[0].value,
+                         slot->operand[1].value,
+                         &sim->pending_results[i],
+                         error))
+                return false;
+
+            /* Execution is finished; wait for a CDB broadcast. */
+            slot->status = SLOT_WAITING_FOR_CDB;
+            slot_event(sim, EVENT_EXEC_COMPLETE, slot);
+        }
     }
-    if (slot->status != SLOT_EXECUTING) return true;
-    const Instruction *instruction = &sim->program[slot->pc];
-    if (--slot->execution_cycles_left == 0) {
-        if (!isa_alu(instruction, slot->operand[0].value, (Value){0},
-                     &sim->pending_results[i], error)) return false;
-        slot->status = SLOT_WAITING_FOR_CDB;
-        slot_event(sim, EVENT_EXEC_COMPLETE, slot);
-    }
+
     return true;
 }
 
@@ -84,3 +140,5 @@ SimStepResult tomasulo_advance(SimState *sim, SimError *error)
         return SIM_STEP_ERROR;
     return SIM_ADVANCED;
 }
+
+

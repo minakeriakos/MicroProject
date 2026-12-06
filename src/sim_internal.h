@@ -14,15 +14,20 @@ struct SimState {
     Memory *memory;
     CycleSnapshot snapshot;
     QueueEntryView *queue;
-    SlotView slot;
-    CycleEvent events[4];          /* Starter only. Size from capacity when adding slots. */
+    SlotView *slots;
+    size_t slot_count;
+    size_t integer_start;
+    Cycle *eligible_cycle;
+    bool *occupied_at_start;
+    CycleEvent *events;
+    size_t event_capacity;
     CacheLineView *cache;
-    Value pending_result;
+    Value *pending_results;
     bool failed;
 };
 
 void sim_error(SimError *error, size_t line, const char *message);
-void sim_event(SimState *sim, CycleEventKind kind);
+bool sim_event(SimState *sim, CycleEvent event);
 SimStepResult tomasulo_advance(SimState *sim, SimError *error);
 SimStepResult pipeline_advance(SimState *sim, SimError *error);
 

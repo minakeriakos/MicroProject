@@ -34,12 +34,38 @@ static void refresh_snapshot(SimState *sim)
     for (size_t i = 0; i < sim->snapshot.cache_count; ++i) {
         memory_cache_line(sim->memory, i, &sim->cache[i]);
     }
-    sim->snapshot.halted = remaining == 0 && sim->slot.status == SLOT_FREE;
+    sim->snapshot.halted = remaining == 0;
+    for (size_t i = 0; i < sim->slot_count; ++i) {
+        if (sim->slots[i].status != SLOT_FREE) sim->snapshot.halted = false;
+    }
 }
 
 static bool initialize_buffers(SimState *sim, const Program *program,
                                const SimInitialState *initial, SimError *error)
 {
+    for (size_t unit = 0; unit < UNIT_COUNT; ++unit) {
+        if (unit == STATION_INT) sim->integer_start = sim->slot_count;
+        if (sim->config.capacity[unit] > SIZE_MAX - sim->slot_count) {
+            sim_error(error, 0, "Slot count overflow.");
+            return false;
+        }
+        sim->slot_count += sim->config.capacity[unit];
+    }
+    if (sim->slot_count > (SIZE_MAX - 4) / 4) {
+        sim_error(error, 0, "Event capacity overflow.");
+        return false;
+    }
+    sim->event_capacity = 4 * sim->slot_count + 4;
+    sim->slots = calloc(sim->slot_count, sizeof *sim->slots);
+    sim->pending_results = calloc(sim->slot_count, sizeof *sim->pending_results);
+    sim->eligible_cycle = calloc(sim->slot_count, sizeof *sim->eligible_cycle);
+    sim->occupied_at_start = calloc(sim->slot_count, sizeof *sim->occupied_at_start);
+    sim->events = calloc(sim->event_capacity, sizeof *sim->events);
+    if (!sim->slots || !sim->pending_results || !sim->eligible_cycle ||
+        !sim->occupied_at_start || !sim->events) {
+        sim_error(error, 0, "Could not allocate station storage.");
+        return false;
+    }
     sim->program_count = program_instruction_count(program);
     sim->queue = calloc(sim->config.queue_capacity, sizeof *sim->queue);
     if (sim->program_count) {
@@ -71,11 +97,11 @@ SimState *sim_create(const SimConfig *config, const Program *program,
 {
     if (!program || !config || !config->queue_capacity ||
         (config->mode != MODE_TOMASULO && config->mode != MODE_IN_ORDER) ||
-        config->capacity[STATION_INT] != 1 ||
+        !config->capacity[STATION_INT] ||
         !config->latency[OP_ADDI] || !config->latency[OP_SUBI] ||
         (initial && (initial->memory_count > config->memory.backing_bytes ||
                       (initial->memory_count && !initial->memory_bytes)))) {
-        sim_error(error, 0, "Invalid starter configuration. Use one integer slot and positive latencies.");
+        sim_error(error, 0, "Invalid configuration. Use at least one integer slot and positive integer latencies.");
         return NULL;
     }
     SimState *sim = calloc(1, sizeof *sim);
@@ -99,6 +125,11 @@ void sim_destroy(SimState *sim)
         free(sim->initial_bytes);
         free(sim->program);
         free(sim->queue);
+        free(sim->slots);
+        free(sim->pending_results);
+        free(sim->eligible_cycle);
+        free(sim->occupied_at_start);
+        free(sim->events);
         free(sim);
     }
 }
@@ -124,9 +155,18 @@ bool sim_reset(SimState *sim, SimError *error)
     sim->next_issue_pc = 0;
     sim->next_id = 1;
     sim->failed = false;
-    sim->slot = (SlotView){.unit = STATION_INT, .status = SLOT_FREE, .pc = NO_PC};
+    size_t index = 0;
+    for (size_t unit = 0; unit < UNIT_COUNT; ++unit) {
+        for (size_t j = 0; j < sim->config.capacity[unit]; ++j, ++index) {
+            sim->slots[index] = (SlotView){.unit = (UnitKind)unit, .slot = j,
+                .status = SLOT_FREE, .pc = NO_PC};
+            sim->pending_results[index] = (Value){0};
+            sim->eligible_cycle[index] = 0;
+            sim->occupied_at_start[index] = false;
+        }
+    }
     sim->snapshot = (CycleSnapshot){
-        .mode = sim->config.mode, .queue = sim->queue, .slots = &sim->slot, .slot_count = 1,
+        .mode = sim->config.mode, .queue = sim->queue, .slots = sim->slots, .slot_count = sim->slot_count,
         .cache = sim->cache, .cache_count = line_count,
         .cache_block_bytes = sim->config.memory.block_bytes, .events = sim->events
     };
@@ -146,11 +186,14 @@ bool sim_reset(SimState *sim, SimError *error)
     return true;
 }
 
-void sim_event(SimState *sim, CycleEventKind kind)
+bool sim_event(SimState *sim, CycleEvent event)
 {
-    sim->events[sim->snapshot.event_count++] = (CycleEvent){
-        .kind = kind, .id = sim->slot.id, .pc = sim->slot.pc
-    };
+    if (sim->snapshot.event_count >= sim->event_capacity) {
+        sim->failed = true;
+        return false;
+    }
+    sim->events[sim->snapshot.event_count++] = event;
+    return true;
 }
 
 SimStepResult sim_step(SimState *sim, SimError *error)
@@ -178,6 +221,10 @@ SimStepResult sim_step(SimState *sim, SimError *error)
     if (result == SIM_STEP_ERROR) {
         sim->failed = true;
         return result;
+    }
+    if (sim->failed) {
+        sim_error(error, 0, "Cycle event capacity exceeded.");
+        return SIM_STEP_ERROR;
     }
     refresh_snapshot(sim);
     return sim->snapshot.halted ? SIM_HALTED : SIM_ADVANCED;

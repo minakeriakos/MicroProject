@@ -31,6 +31,18 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(cdb_tests tests/cdb_tests.c)
+    target_include_directories(cdb_tests PRIVATE src)
+    target_link_libraries(cdb_tests PRIVATE tomasulo_core)
+    enable_warnings(cdb_tests)
+    add_test(NAME cdb_broadcast COMMAND cdb_tests)
+
+    add_executable(execution_tests tests/execution_tests.c)
+    target_include_directories(execution_tests PRIVATE src)
+    target_link_libraries(execution_tests PRIVATE tomasulo_core)
+    enable_warnings(execution_tests)
+    add_test(NAME execution_readiness COMMAND execution_tests)
+
     add_executable(starter_tests tests/starter_tests.c)
     target_link_libraries(starter_tests PRIVATE tomasulo_core)
     enable_warnings(starter_tests)

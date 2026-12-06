@@ -94,6 +94,7 @@ SimState *sim_create(const SimConfig *config, const Program *program,
 void sim_destroy(SimState *sim)
 {
     if (sim) {
+        pipeline_destroy(sim);
         memory_destroy(sim->memory);
         free(sim->cache);
         free(sim->initial_bytes);

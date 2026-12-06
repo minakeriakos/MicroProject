@@ -3,6 +3,8 @@
 
 #include "sim.h"
 
+struct PipelineState;
+
 struct SimState {
     SimConfig config;
     Instruction *program;
@@ -19,11 +21,13 @@ struct SimState {
     CacheLineView *cache;
     Value pending_result;
     bool failed;
+    struct PipelineState *pipeline;   /* P5: private to pipeline.c */
 };
 
 void sim_error(SimError *error, size_t line, const char *message);
 void sim_event(SimState *sim, CycleEventKind kind);
 SimStepResult tomasulo_advance(SimState *sim, SimError *error);
 SimStepResult pipeline_advance(SimState *sim, SimError *error);
+void pipeline_destroy(SimState *sim);
 
 #endif

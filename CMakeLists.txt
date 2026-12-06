@@ -37,6 +37,14 @@ if(BUILD_TESTING)
     add_test(NAME starter_core COMMAND starter_tests
         "${CMAKE_CURRENT_SOURCE_DIR}/examples/arithmetic.asm"
         "${CMAKE_CURRENT_SOURCE_DIR}/examples/project_loop.asm")
+
+    add_executable(pipeline_tests tests/pipeline_tests.c)
+    target_link_libraries(pipeline_tests PRIVATE tomasulo_core)
+    enable_warnings(pipeline_tests)
+    add_test(NAME pipeline_core COMMAND pipeline_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/examples/arithmetic.asm"
+        "${CMAKE_CURRENT_SOURCE_DIR}/examples/inorder_raw.asm")
+
     add_test(NAME starter_cli COMMAND tomasulo_cli
         "${CMAKE_CURRENT_SOURCE_DIR}/examples/arithmetic.asm")
     set_tests_properties(starter_cli PROPERTIES PASS_REGULAR_EXPRESSION "R2 = 12")

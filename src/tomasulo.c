@@ -116,10 +116,6 @@ static bool issue_instruction(SimState *sim, SimError *error)
     }
 
     SlotView *slot = &sim->slots[i];
-
-    RegisterView *source =
-    get_register(sim, instruction->src[0]);
-
     RegisterView *destination =
     get_register(sim, instruction->dst);
 
@@ -131,11 +127,10 @@ static bool issue_instruction(SimState *sim, SimError *error)
         .id = sim->next_id++,
         .pc = pc,
         .opcode = instruction->opcode,
-        .operand = {{
-            .value = source->producer == NO_INSTRUCTION_ID
-                     ? source->value : (Value){0},
-            .producer = source->producer
-        }},
+        .operand = {
+            capture_operand(sim, instruction->src[0]), // Vj, Qj
+            capture_operand(sim, instruction->src[1])  // Vk, Qk
+},
         .execution_cycles_left =
             sim->config.latency[instruction->opcode]
     };

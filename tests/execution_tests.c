@@ -21,7 +21,7 @@ static size_t event_count(const SimState *sim, CycleEventKind kind,
 
 int main(void)
 {
-    /* Seed stations directly: issue and CDB wake-up are not finished yet. */
+    /* Seed stations directly to test execution independently of issue. */
     Instruction program[] = {{
         .opcode = OP_ADDI, .dst = {REG_INT, 1},
         .src = {{REG_INT, 0}, {REG_NONE, 0}},
@@ -87,8 +87,9 @@ int main(void)
     CHECK(slots[5].status == SLOT_HELD);
     CHECK(slots[6].status == SLOT_WAITING);
     CHECK(slots[6].execution_cycles_left == 2);
-    CHECK(slots[7].status == SLOT_WAITING_FOR_CDB);
-    CHECK(results[7].as.integer_bits == 42);
+    CHECK(slots[7].status == SLOT_FREE);
+    CHECK(results[7].kind == VALUE_NONE);
+    CHECK(event_count(&sim, EVENT_CDB_WRITE, 8) == 1);
 
     /* Advance the test clock: the two-cycle operation finishes at 11. */
     sim.snapshot.cycle = 11;
@@ -99,6 +100,8 @@ int main(void)
     CHECK(event_count(&sim, EVENT_EXEC_COMPLETE, 1) == 1);
     CHECK(event_count(&sim, EVENT_EXEC_START, 1) == 0);
     CHECK(slots[4].status == SLOT_WAITING);
+    CHECK(slots[1].status == SLOT_FREE);
+    CHECK(event_count(&sim, EVENT_CDB_WRITE, 2) == 1);
 
     puts("Execution readiness and timing checks passed.");
     return 0;

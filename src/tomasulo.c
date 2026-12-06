@@ -159,34 +159,105 @@ static bool issue_instruction(SimState *sim, SimError *error)
     return true;
 }
 
-/* Execution owner: extend to all slots, readiness and CDB wake-up. */
-static void write_back(SimState *sim)
-{
-    size_t i = sim->integer_start;
-    SlotView *slot = &sim->slots[i];
-    if (slot->status != SLOT_WAITING_FOR_CDB) return;
-    const Instruction *instruction = &sim->program[slot->pc];
-    RegisterView *destination = &sim->snapshot.integer[instruction->dst.index];
-    if (destination->producer == slot->id) {
-        destination->value = sim->pending_results[i];
-        destination->producer = NO_INSTRUCTION_ID;
+static size_t select_cdb_winner(const SimState *sim){
+    /* This means no winner yet. */
+    size_t winner = sim->slot_count;
+
+    for (size_t i = 0; i < sim->slot_count; i++) {
+
+        /* Skip instructions that have not finished. */
+        if (sim->slots[i].status != SLOT_WAITING_FOR_CDB)
+            continue;
+
+        /* Select the first completed instruction. */
+        if (winner == sim->slot_count)
+            winner = i;
+
+        /* Select this instruction if it is older. */
+        else if (sim->slots[i].id < sim->slots[winner].id)
+            winner = i;
     }
-    slot_event(sim, EVENT_CDB_WRITE, slot);
-    *slot = (SlotView){.unit = STATION_INT, .slot = 0, .status = SLOT_FREE, .pc = NO_PC};
-    sim->pending_results[i] = (Value){0};
-    sim->eligible_cycle[i] = 0;
+
+    return winner;
 }
 
-static bool is_arithmetic_unit (UnitKind unit)
-{
-     if (unit == STATION_INT || unit == STATION_FP_ADD || unit == STATION_FP_MUL) {
-         return true;
-     }
-     return false;
+static void broadcast_result(SimState *sim, size_t winner){
+    InstructionId id = sim->slots[winner].id;
+    Value result = sim->pending_results[winner];
+
+    /* Check every waiting station. */
+    for (size_t i = 0; i < sim->slot_count; i++) {
+        if (sim->slots[i].status != SLOT_WAITING)
+            continue;
+
+        for (size_t j = 0; j < 2; j++) {
+
+            /* Update operands waiting for this result. */
+            if (sim->slots[i].operand[j].producer == id) {
+                sim->slots[i].operand[j].value = result;
+                sim->slots[i].operand[j].producer = NO_INSTRUCTION_ID;
+
+                /* Allow execution next cycle. */
+                sim->eligible_cycle[i] = sim->snapshot.cycle + 1;
+            }
+        }
+    }
+
+    /* Find the destination register. */
+    Pc pc = sim->slots[winner].pc;
+    RegisterRef reg = sim->program[pc].dst;
+    RegisterView *destination = get_register(sim, reg);
+
+    /* Update the register only if its producer still matches. */
+    if (destination != NULL && destination->producer == id) {
+        if (reg.bank != REG_INT || reg.index != 0) {
+            destination->value = result;
+            destination->producer = NO_INSTRUCTION_ID;
+        }
+    }
+
+    /* Record the broadcast. */
+    slot_event(sim, EVENT_CDB_WRITE, &sim->slots[winner]);
+
+    /* Keep the station's type and position when clearing it. */
+    UnitKind unit = sim->slots[winner].unit;
+    size_t position = sim->slots[winner].slot;
+
+    sim->slots[winner] = (SlotView){
+        .unit = unit,
+        .slot = position,
+        .status = SLOT_FREE,
+        .pc = NO_PC
+    };
+
+    /* Clear the saved result and timing. */
+    sim->pending_results[winner] = (Value){0};
+    sim->eligible_cycle[winner] = 0;
 }
 
-static bool operands_ready(const Instruction *instruction, const SlotView *slot)
+/* Execution owner: extend to all slots, readiness and CDB wake-up. */
+static void write_back(SimState *sim){
+    /* Choose the oldest completed instruction. */
+    size_t winner = select_cdb_winner(sim);
+
+    /* Nothing is ready to broadcast. */
+    if (winner == sim->slot_count)
+        return;
+
+    /* Broadcast one result this cycle. */
+    broadcast_result(sim, winner);
+}
+
+static bool is_arithmetic_unit(UnitKind unit)
 {
+    /* Only these stations use arithmetic execution. */
+    if (unit == STATION_INT || unit == STATION_FP_ADD || unit == STATION_FP_MUL) {
+        return true;
+    }
+    return false;
+}
+
+static bool operands_ready(const Instruction *instruction, const SlotView *slot){
     if (instruction == NULL || slot == NULL)
         return false;
 

@@ -7,33 +7,155 @@ static void slot_event(SimState *sim, CycleEventKind kind, const SlotView *slot)
     sim_event(sim, (CycleEvent){.kind = kind, .id = slot->id, .pc = slot->pc});
 }
 
-/* Issue owner: extend allocation and operand/tag capture. */
+
+static UnitKind get_unit_type(Opcode opcode)
+{
+    if (opcode == OP_ADDI || opcode == OP_SUBI)
+        return STATION_INT;
+
+    if (opcode == OP_ADD_S || opcode == OP_SUB_S ||
+        opcode == OP_ADD_D || opcode == OP_SUB_D)
+        return STATION_FP_ADD;
+
+    if (opcode == OP_MUL_S || opcode == OP_DIV_S ||
+        opcode == OP_MUL_D || opcode == OP_DIV_D)
+        return STATION_FP_MUL;
+
+    if (opcode == OP_LW || opcode == OP_LD ||
+        opcode == OP_L_S || opcode == OP_L_D)
+        return BUFFER_LOAD;
+
+    if (opcode == OP_SW || opcode == OP_SD ||
+        opcode == OP_S_S || opcode == OP_S_D)
+        return BUFFER_STORE;
+
+    if (opcode == OP_BEQ || opcode == OP_BNE ||
+        opcode == OP_BEQZ || opcode == OP_BNEZ)
+        return STATION_BRANCH;
+
+    return UNIT_COUNT;
+}
+
+
+
+static size_t find_free_slot(SimState *sim, UnitKind unit)
+{
+    for (size_t i = 0; i < sim->slot_count; ++i) {
+
+        if (sim->slots[i].unit == unit &&
+            sim->slots[i].status == SLOT_FREE &&
+            !sim->occupied_at_start[i]) {
+
+            return i;
+        }
+    }
+
+    return sim->slot_count;
+}
+
+
+static RegisterView *get_register(SimState *sim, RegisterRef reg)
+{
+    if (reg.bank == REG_INT)
+        return &sim->snapshot.integer[reg.index];
+
+    if (reg.bank == REG_FP)
+        return &sim->snapshot.fp[reg.index];
+
+    return NULL;
+}
+
+static OperandView capture_operand(SimState *sim, RegisterRef reg)
+{
+    OperandView operand = {0};
+
+    RegisterView *source = get_register(sim, reg);
+
+    if (source == NULL)
+        return operand;
+
+    if (source->producer == NO_INSTRUCTION_ID) {
+        operand.value = source->value;
+    }
+    else {
+        operand.producer = source->producer;
+    }
+
+    return operand;
+}
+
+
 static bool issue_instruction(SimState *sim, SimError *error)
 {
-    size_t i = sim->integer_start;
-    SlotView *slot = &sim->slots[i];
-    if (sim->next_issue_pc >= sim->program_count) return true;
-    if (sim->occupied_at_start[i] || slot->status != SLOT_FREE) {
-        sim_event(sim, (CycleEvent){.kind = EVENT_ISSUE_STALL,
-            .pc = sim->next_issue_pc, .stall = STALL_NO_SLOT});
+    if (sim->next_issue_pc >= sim->program_count)
         return true;
-    }
+
     Pc pc = sim->next_issue_pc;
     const Instruction *instruction = &sim->program[pc];
-    if (instruction->opcode != OP_ADDI && instruction->opcode != OP_SUBI) {
-        sim_error(error, instruction->source_line, "Starter scheduler supports ADDI and SUBI.");
+
+    if (instruction->opcode != OP_ADDI &&
+        instruction->opcode != OP_SUBI) {
+
+        sim_error(error, instruction->source_line,
+                  "Starter scheduler supports ADDI and SUBI.");
         return false;
     }
-    RegisterView *source = &sim->snapshot.integer[instruction->src[0].index];
-    RegisterView *destination = &sim->snapshot.integer[instruction->dst.index];
-    *slot = (SlotView){.unit = STATION_INT, .slot = 0, .status = SLOT_WAITING,
-        .id = sim->next_id++, .pc = pc, .opcode = instruction->opcode,
-        .operand = {{.value = source->value}},
-        .execution_cycles_left = sim->config.latency[instruction->opcode]};
+
+    /* Find an available integer reservation station. */
+    UnitKind unit = get_unit_type(instruction->opcode);
+    size_t i = find_free_slot(sim, unit);
+    /* Stall if no suitable station is available. */
+    if (i == sim->slot_count) {
+        sim_event(sim, (CycleEvent){
+            .kind = EVENT_ISSUE_STALL,
+            .pc = sim->next_issue_pc,
+            .stall = STALL_NO_SLOT
+        });
+
+        return true;
+    }
+
+    SlotView *slot = &sim->slots[i];
+
+    RegisterView *source =
+    get_register(sim, instruction->src[0]);
+
+    RegisterView *destination =
+    get_register(sim, instruction->dst);
+
+    /* Fill the selected reservation station. */
+    *slot = (SlotView){
+        .unit = unit,
+        .slot = slot->slot,
+        .status = SLOT_WAITING,
+        .id = sim->next_id++,
+        .pc = pc,
+        .opcode = instruction->opcode,
+        .operand = {{
+            .value = source->producer == NO_INSTRUCTION_ID
+                     ? source->value : (Value){0},
+            .producer = source->producer
+        }},
+        .execution_cycles_left =
+            sim->config.latency[instruction->opcode]
+    };
+
+    /* Execution cannot begin in the issue cycle. */
     sim->eligible_cycle[i] = sim->snapshot.cycle + 1;
-    if (destination->reg.index != 0) destination->producer = slot->id;
+
+    /* Assign the destination register's producer tag. */
+    if (destination != NULL) {
+    if (destination->reg.bank != REG_INT ||
+        destination->reg.index != 0) {
+
+        destination->producer = slot->id;
+    }
+}
+
     ++sim->next_issue_pc;
+
     slot_event(sim, EVENT_ISSUE, slot);
+
     return true;
 }
 

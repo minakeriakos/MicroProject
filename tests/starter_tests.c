@@ -1,6 +1,7 @@
 #include "starter.h"
 
 #include <stdio.h>
+#include <string.h>
 
 #define CHECK(condition) do { \
     if (!(condition)) { \
@@ -30,6 +31,126 @@ static int check_memory_and_branch(void)
     BranchResolution actual = branch_resolve(BR_WEAKLY_NOT_TAKEN, &predicted, true);
     CHECK(actual.mispredicted && actual.redirect && actual.correct_next == 1);
     CHECK(actual.updated_counter == BR_WEAKLY_TAKEN);
+    return 0;
+}
+
+static int check_memory_transactions(void)
+{
+    SimError error = {0};
+    uint8_t initial[64] = {
+        0xfe, 0xff, 0xff, 0xff, 0x00, 0x00, 0x80, 0x3f
+    };
+    MemoryConfig config = {
+        .backing_bytes = sizeof initial, .cache_bytes = 16, .block_bytes = 8,
+        .hit_latency = 2, .miss_penalty = 3
+    };
+    Memory *memory = memory_create(&config, initial, sizeof initial, &error);
+    CHECK(memory != NULL);
+
+    MemoryRequest load = {
+        .op = {.id = 1, .kind = MEM_LOAD, .address = 0, .width = 4,
+               .address_known = true},
+        .opcode = OP_LW,
+        .instruction_latency = 2
+    };
+    CHECK(memory_begin(memory, &load, 10, &error) == MEM_STARTED);
+    MemoryCompletion completion = {0};
+    CHECK(memory_poll(memory, 16, &completion, &error) == MEM_NO_COMPLETION);
+    for (size_t i = 0; i < memory_cache_line_count(memory); ++i) {
+        CacheLineView line;
+        CHECK(memory_cache_line(memory, i, &line) && !line.valid);
+    }
+    CHECK(memory_poll(memory, 17, &completion, &error) == MEM_COMPLETED);
+    CHECK(completion.id == 1 && completion.blocks_hit == 0 &&
+          completion.blocks_missed == 1);
+    CHECK(completion.load_value.kind == VALUE_INT &&
+          completion.load_value.as.integer_bits == UINT64_C(0xfffffffffffffffe));
+    CacheLineView line;
+    CHECK(memory_cache_line(memory, 0, &line) && line.valid &&
+          line.block_base == 0);
+
+    load.op.id = 2;
+    load.op.address = 4;
+    load.op.width = 4;
+    load.opcode = OP_L_S;
+    load.instruction_latency = 1;
+    CHECK(memory_begin(memory, &load, 18, &error) == MEM_STARTED);
+    CHECK(memory_poll(memory, 20, &completion, &error) == MEM_NO_COMPLETION);
+    CHECK(memory_poll(memory, 21, &completion, &error) == MEM_COMPLETED);
+    CHECK(completion.blocks_hit == 1 && completion.blocks_missed == 0);
+    CHECK(completion.load_value.kind == VALUE_FP &&
+          completion.load_value.as.fp == 1.0);
+
+    MemoryRequest store = {
+        .op = {.id = 3, .kind = MEM_STORE, .address = 8, .width = 8,
+               .address_known = true},
+        .opcode = OP_SD,
+        .store_value = {.kind = VALUE_INT,
+                        .as.integer_bits = UINT64_C(0x1122334455667788)},
+        .instruction_latency = 1
+    };
+    CHECK(memory_begin(memory, &store, 22, &error) == MEM_STARTED);
+    uint8_t bytes[8] = {0};
+    CHECK(memory_read_bytes(memory, 8, bytes, sizeof bytes));
+    CHECK(bytes[0] == 0 && bytes[7] == 0);
+    CHECK(memory_poll(memory, 27, &completion, &error) == MEM_NO_COMPLETION);
+    CHECK(memory_poll(memory, 28, &completion, &error) == MEM_COMPLETED);
+    CHECK(completion.kind == MEM_STORE && completion.blocks_missed == 1);
+    CHECK(memory_read_bytes(memory, 8, bytes, sizeof bytes));
+    CHECK(bytes[0] == 0x88 && bytes[7] == 0x11);
+    bool cached_store_block = false;
+    for (size_t i = 0; i < memory_cache_line_count(memory); ++i) {
+        CHECK(memory_cache_line(memory, i, &line));
+        if (line.valid && line.block_base == 8) {
+            cached_store_block = true;
+            CHECK(memcmp(line.bytes, bytes, sizeof bytes) == 0);
+        }
+    }
+    CHECK(cached_store_block);
+
+    load.op.id = 4;
+    load.op.address = 16;
+    load.op.width = 8;
+    load.opcode = OP_LD;
+    CHECK(memory_begin(memory, &load, 29, &error) == MEM_STARTED);
+    CHECK(memory_poll(memory, 35, &completion, &error) == MEM_COMPLETED);
+    CHECK(completion.blocks_missed == 1);
+    bool retained_block_eight = false;
+    bool installed_block_sixteen = false;
+    for (size_t i = 0; i < memory_cache_line_count(memory); ++i) {
+        CHECK(memory_cache_line(memory, i, &line));
+        retained_block_eight |= line.valid && line.block_base == 8;
+        installed_block_sixteen |= line.valid && line.block_base == 16;
+    }
+    CHECK(retained_block_eight && installed_block_sixteen);
+
+    load.op.id = 5;
+    load.op.address = 8;
+    CHECK(memory_begin(memory, &load, 36, &error) == MEM_STARTED);
+    CHECK(memory_poll(memory, 39, &completion, &error) == MEM_COMPLETED);
+    CHECK(completion.blocks_hit == 1 && completion.blocks_missed == 0);
+
+    store.op.id = 6;
+    store.op.address = 24;
+    store.op.width = 4;
+    store.opcode = OP_S_S;
+    store.store_value = (Value){.kind = VALUE_FP, .as.fp = 1.5};
+    CHECK(memory_begin(memory, &store, 40, &error) == MEM_STARTED);
+    CHECK(memory_poll(memory, 46, &completion, &error) == MEM_COMPLETED);
+    CHECK(memory_read_bytes(memory, 24, bytes, 4));
+    CHECK(bytes[0] == 0x00 && bytes[1] == 0x00 &&
+          bytes[2] == 0xc0 && bytes[3] == 0x3f);
+
+    load.op.id = 7;
+    load.op.address = 24;
+    load.op.width = 4;
+    load.opcode = OP_L_S;
+    CHECK(memory_begin(memory, &load, 47, &error) == MEM_STARTED);
+    CHECK(memory_poll(memory, 50, &completion, &error) == MEM_COMPLETED);
+    CHECK(completion.load_value.kind == VALUE_FP &&
+          completion.load_value.as.fp == 1.5);
+
+    memory_destroy(memory);
     return 0;
 }
 
@@ -80,6 +201,7 @@ int main(int argc, char **argv)
 {
     CHECK(argc == 5);
     CHECK(check_memory_and_branch() == 0);
+    CHECK(check_memory_transactions() == 0);
     CHECK(check_isa() == 0);
     SimError error = {0};
     Program *loop = program_load_file(argv[2], &error);

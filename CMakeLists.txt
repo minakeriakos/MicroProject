@@ -1,3 +1,4 @@
+
 cmake_minimum_required(VERSION 3.20)
 project(TomasuloStarter LANGUAGES C)
 
@@ -51,10 +52,19 @@ if(BUILD_TESTING)
         "${CMAKE_CURRENT_SOURCE_DIR}/examples/project_loop.asm"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/invalid_assembly.asm"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/isa_coverage.asm")
+
     add_executable(branch_tests tests/branch_tests.c)
     target_link_libraries(branch_tests PRIVATE tomasulo_core)
     enable_warnings(branch_tests)
     add_test(NAME branch_unit COMMAND branch_tests)
+
+    add_executable(pipeline_tests tests/pipeline_tests.c)
+    target_link_libraries(pipeline_tests PRIVATE tomasulo_core)
+    enable_warnings(pipeline_tests)
+    add_test(NAME pipeline_core COMMAND pipeline_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/examples/arithmetic.asm"
+        "${CMAKE_CURRENT_SOURCE_DIR}/examples/inorder_raw.asm")
+
     add_test(NAME starter_cli COMMAND tomasulo_cli
         "${CMAKE_CURRENT_SOURCE_DIR}/examples/arithmetic.asm")
     set_tests_properties(starter_cli PROPERTIES PASS_REGULAR_EXPRESSION "R2 = 12")

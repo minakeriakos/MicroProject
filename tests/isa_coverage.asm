@@ -1,0 +1,24 @@
+start:
+ADDI R1, R0, #5
+SUBI R1, R1, 1
+ADD.S F0, F1, F2
+SUB.S F0, F1, F2
+MUL.S F0, F1, F2
+DIV.S F0, F1, F2
+ADD.D F0, F1, F2
+SUB.D F0, F1, F2
+MUL.D F0, F1, F2
+DIV.D F0, F1, F2
+LW R1, -4(R2)
+LD R1, 8(R2)
+L.S F0, 0(R2)
+L.D F0, 8(R2)
+SW R1, 0(R2)
+SD R1, 8(R2)
+S.S F0, 0(R2)
+S.D F0, 8(R2)
+BEQ R1, R2, done
+BNE R1, R2, done
+BEQZ R1, done
+BNEZ R1, done
+done:

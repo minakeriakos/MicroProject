@@ -36,7 +36,9 @@ if(BUILD_TESTING)
     enable_warnings(starter_tests)
     add_test(NAME starter_core COMMAND starter_tests
         "${CMAKE_CURRENT_SOURCE_DIR}/examples/arithmetic.asm"
-        "${CMAKE_CURRENT_SOURCE_DIR}/examples/project_loop.asm")
+        "${CMAKE_CURRENT_SOURCE_DIR}/examples/project_loop.asm"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/invalid_assembly.asm"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/isa_coverage.asm")
     add_test(NAME starter_cli COMMAND tomasulo_cli
         "${CMAKE_CURRENT_SOURCE_DIR}/examples/arithmetic.asm")
     set_tests_properties(starter_cli PROPERTIES PASS_REGULAR_EXPRESSION "R2 = 12")

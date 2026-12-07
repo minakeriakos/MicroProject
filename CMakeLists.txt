@@ -44,6 +44,12 @@ if(BUILD_TESTING)
     enable_warnings(execution_tests)
     add_test(NAME execution_readiness COMMAND execution_tests)
 
+    add_executable(memory_scheduler_tests tests/memory_scheduler_tests.c)
+    target_link_libraries(memory_scheduler_tests PRIVATE tomasulo_core)
+    enable_warnings(memory_scheduler_tests)
+    add_test(NAME tomasulo_memory COMMAND memory_scheduler_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/memory_scheduler.asm")
+
     add_executable(starter_tests tests/starter_tests.c)
     target_link_libraries(starter_tests PRIVATE tomasulo_core)
     enable_warnings(starter_tests)

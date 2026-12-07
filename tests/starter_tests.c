@@ -154,6 +154,88 @@ static int check_memory_transactions(void)
     return 0;
 }
 
+static int check_cross_block_memory_access(void)
+{
+    SimError error = {0};
+    uint8_t initial[32] = {
+        [3] = 0x11, [4] = 0x22, [5] = 0x33, [6] = 0x44,
+        [7] = 0x55, [8] = 0x66, [9] = 0x77, [10] = 0x88
+    };
+    MemoryConfig config = {
+        .backing_bytes = sizeof initial, .cache_bytes = 16, .block_bytes = 4,
+        .hit_latency = 1, .miss_penalty = 2
+    };
+    Memory *memory = memory_create(&config, initial, sizeof initial, &error);
+    CHECK(memory != NULL);
+
+    MemoryRequest load = {
+        .op = {.id = 1, .kind = MEM_LOAD, .address = 3, .width = 8,
+               .address_known = true},
+        .opcode = OP_LD,
+        .instruction_latency = 1
+    };
+    CHECK(memory_begin(memory, &load, 1, &error) == MEM_STARTED);
+    MemoryCompletion completion = {0};
+    CHECK(memory_poll(memory, 10, &completion, &error) == MEM_NO_COMPLETION);
+    CHECK(memory_poll(memory, 11, &completion, &error) == MEM_COMPLETED);
+    CHECK(completion.blocks_hit == 0 && completion.blocks_missed == 3);
+    CHECK(completion.load_value.kind == VALUE_INT &&
+          completion.load_value.as.integer_bits == UINT64_C(0x8877665544332211));
+
+    MemoryRequest store = {
+        .op = {.id = 2, .kind = MEM_STORE, .address = 3, .width = 8,
+               .address_known = true},
+        .opcode = OP_SD,
+        .store_value = {.kind = VALUE_INT,
+                        .as.integer_bits = UINT64_C(0x0102030405060708)},
+        .instruction_latency = 1
+    };
+    CHECK(memory_begin(memory, &store, 12, &error) == MEM_STARTED);
+    uint8_t bytes[8] = {0};
+    CHECK(memory_read_bytes(memory, 3, bytes, sizeof bytes));
+    CHECK(bytes[0] == 0x11 && bytes[7] == 0x88);
+    CHECK(memory_poll(memory, 15, &completion, &error) == MEM_NO_COMPLETION);
+    CHECK(memory_poll(memory, 16, &completion, &error) == MEM_COMPLETED);
+    CHECK(completion.blocks_hit == 3 && completion.blocks_missed == 0);
+    CHECK(memory_read_bytes(memory, 3, bytes, sizeof bytes));
+    const uint8_t expected_bytes[8] = {
+        0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01
+    };
+    CHECK(memcmp(bytes, expected_bytes, sizeof bytes) == 0);
+
+    const uint8_t expected_block_zero[4] = {0x00, 0x00, 0x00, 0x08};
+    const uint8_t expected_block_four[4] = {0x07, 0x06, 0x05, 0x04};
+    const uint8_t expected_block_eight[4] = {0x03, 0x02, 0x01, 0x00};
+    bool cached_zero = false;
+    bool cached_four = false;
+    bool cached_eight = false;
+    for (size_t i = 0; i < memory_cache_line_count(memory); ++i) {
+        CacheLineView line;
+        CHECK(memory_cache_line(memory, i, &line));
+        if (line.valid && line.block_base == 0) {
+            cached_zero = true;
+            CHECK(memcmp(line.bytes, expected_block_zero, 4) == 0);
+        } else if (line.valid && line.block_base == 4) {
+            cached_four = true;
+            CHECK(memcmp(line.bytes, expected_block_four, 4) == 0);
+        } else if (line.valid && line.block_base == 8) {
+            cached_eight = true;
+            CHECK(memcmp(line.bytes, expected_block_eight, 4) == 0);
+        }
+    }
+    CHECK(cached_zero && cached_four && cached_eight);
+
+    load.op.id = 3;
+    CHECK(memory_begin(memory, &load, 17, &error) == MEM_STARTED);
+    CHECK(memory_poll(memory, 21, &completion, &error) == MEM_COMPLETED);
+    CHECK(completion.blocks_hit == 3 && completion.blocks_missed == 0);
+    CHECK(completion.load_value.kind == VALUE_INT &&
+          completion.load_value.as.integer_bits == UINT64_C(0x0102030405060708));
+
+    memory_destroy(memory);
+    return 0;
+}
+
 static int check_isa(void)
 {
     SimError error = {0};
@@ -202,6 +284,7 @@ int main(int argc, char **argv)
     CHECK(argc == 5);
     CHECK(check_memory_and_branch() == 0);
     CHECK(check_memory_transactions() == 0);
+    CHECK(check_cross_block_memory_access() == 0);
     CHECK(check_isa() == 0);
     SimError error = {0};
     Program *loop = program_load_file(argv[2], &error);

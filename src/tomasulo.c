@@ -1,5 +1,7 @@
 #include "sim_internal.h"
 
+#include <stdlib.h>
+
 /* Common baseline: only the first integer station is used by the starter.
  * P2 issue and execution owners will extend these phases to all stations. */
 static void slot_event(SimState *sim, CycleEventKind kind, const SlotView *slot)
@@ -132,14 +134,16 @@ static bool issue_instruction(SimState *sim, SimError *error)
     const Instruction *instruction = &sim->program[pc];
     UnitKind unit = get_unit_type(instruction->opcode);
     bool is_branch = unit == STATION_BRANCH;
+    bool is_memory = unit == BUFFER_LOAD || unit == BUFFER_STORE;
+    bool is_integer = instruction->opcode == OP_ADDI ||
+                      instruction->opcode == OP_SUBI;
     /* Behind an unresolved branch, instructions only reserve a held slot. */
     bool holding = branch_unit_busy(sim->branch);
 
     if (unit == UNIT_COUNT ||
-        (!holding && !is_branch &&
-         instruction->opcode != OP_ADDI && instruction->opcode != OP_SUBI)) {
+        (!holding && !is_branch && !is_memory && !is_integer)) {
         sim_error(error, instruction->source_line,
-                  "Scheduler supports ADDI, SUBI and branches so far.");
+                  "Scheduler does not support this instruction yet.");
         return false;
     }
 
@@ -300,6 +304,19 @@ static bool is_arithmetic_unit(UnitKind unit)
     return false;
 }
 
+static bool is_memory_unit(UnitKind unit)
+{
+    return unit == BUFFER_LOAD || unit == BUFFER_STORE;
+}
+
+static uint8_t memory_width(Opcode opcode)
+{
+    return opcode == OP_LD || opcode == OP_L_D ||
+                   opcode == OP_SD || opcode == OP_S_D
+               ? 8
+               : 4;
+}
+
 static bool operands_ready(const Instruction *instruction, const SlotView *slot){
     if (instruction == NULL || slot == NULL)
         return false;
@@ -317,6 +334,115 @@ static bool operands_ready(const Instruction *instruction, const SlotView *slot)
     return true;
 }
 
+static MemoryOpView memory_view(const SlotView *slot)
+{
+    return (MemoryOpView){
+        .id = slot->id,
+        .kind = slot->unit == BUFFER_STORE ? MEM_STORE : MEM_LOAD,
+        .address = slot->address,
+        .width = memory_width(slot->opcode),
+        .address_known = slot->address_known,
+        .access_complete = slot->unit == BUFFER_LOAD &&
+                           slot->status == SLOT_WAITING_FOR_CDB
+    };
+}
+
+static bool memory_order_allows_slot(SimState *sim, size_t candidate_index,
+                                     const MemoryOpView *candidate,
+                                     bool *allowed, SimError *error)
+{
+    *allowed = false;
+    MemoryOpView *active = calloc(sim->slot_count, sizeof *active);
+    if (!active) {
+        sim_error(error, 0, "Could not allocate active memory-operation views.");
+        return false;
+    }
+
+    size_t active_count = 0;
+    for (size_t i = 0; i < sim->slot_count; ++i) {
+        const SlotView *slot = &sim->slots[i];
+        if (i == candidate_index || !is_memory_unit(slot->unit) ||
+            slot->status == SLOT_FREE || slot->status == SLOT_HELD) {
+            continue;
+        }
+        active[active_count++] = memory_view(slot);
+    }
+
+    *allowed = memory_order_allows(candidate, active, active_count);
+    free(active);
+    return true;
+}
+
+static bool execute_memory(SimState *sim, size_t i, SimError *error)
+{
+    SlotView *slot = &sim->slots[i];
+    if (slot->status != SLOT_WAITING ||
+        sim->eligible_cycle[i] > sim->snapshot.cycle) {
+        return true;
+    }
+
+    const Instruction *instruction = &sim->program[slot->pc];
+    if (!operands_ready(instruction, slot)) {
+        return true;
+    }
+
+    if (!slot->address_known) {
+        if (slot->operand[0].value.kind != VALUE_INT ||
+            !memory_effective_address(slot->operand[0].value.as.integer_bits,
+                                      instruction->immediate,
+                                      memory_width(instruction->opcode),
+                                      sim->config.memory.backing_bytes,
+                                      &slot->address, error)) {
+            if (error && !error->message[0]) {
+                sim_error(error, instruction->source_line,
+                          "Memory base register is not an integer value.");
+            } else if (error) {
+                error->source_line = instruction->source_line;
+            }
+            return false;
+        }
+        slot->address_known = true;
+    }
+
+    MemoryOpView operation = memory_view(slot);
+    bool allowed;
+    if (!memory_order_allows_slot(sim, i, &operation, &allowed, error))
+        return false;
+    if (!allowed) {
+        sim_event(sim, (CycleEvent){
+            .kind = EVENT_MEMORY_WAIT, .id = slot->id, .pc = slot->pc,
+            .stall = STALL_MEMORY_ORDER
+        });
+        return true;
+    }
+
+    MemoryRequest request = {
+        .op = operation,
+        .opcode = slot->opcode,
+        .store_value = slot->operand[1].value,
+        .instruction_latency = sim->config.latency[slot->opcode]
+    };
+    MemoryStart started = memory_begin(sim->memory, &request,
+                                       sim->snapshot.cycle, error);
+    if (started == MEM_START_ERROR) {
+        if (error && !error->source_line) {
+            error->source_line = instruction->source_line;
+        }
+        return false;
+    }
+    if (started == MEM_PORT_BUSY) {
+        sim_event(sim, (CycleEvent){
+            .kind = EVENT_MEMORY_WAIT, .id = slot->id, .pc = slot->pc,
+            .stall = STALL_MEMORY_PORT
+        });
+        return true;
+    }
+
+    slot->status = SLOT_EXECUTING;
+    slot_event(sim, EVENT_EXEC_START, slot);
+    return true;
+}
+
 static bool execute_branch(SimState *sim, size_t i, SimError *error);
 
 static bool execute_instructions(SimState *sim, SimError *error)
@@ -331,7 +457,12 @@ static bool execute_instructions(SimState *sim, SimError *error)
             continue;
         }
 
-        /* Skip memory buffers (P3). */
+        if (is_memory_unit(slot->unit)) {
+            if (!execute_memory(sim, i, error))
+                return false;
+            continue;
+        }
+
         if (!is_arithmetic_unit(slot->unit))
             continue;
 
@@ -380,6 +511,55 @@ static void free_slot(SimState *sim, size_t i)
                                .status = SLOT_FREE, .pc = NO_PC};
     sim->pending_results[i] = (Value){0};
     sim->eligible_cycle[i] = 0;
+}
+
+static bool poll_memory(SimState *sim, SimError *error)
+{
+    MemoryCompletion completion;
+    MemoryPoll result = memory_poll(sim->memory, sim->snapshot.cycle,
+                                    &completion, error);
+    if (result == MEM_COMPLETION_ERROR)
+        return false;
+    if (result != MEM_COMPLETED)
+        return true;
+
+    size_t i = sim->slot_count;
+    for (size_t candidate = 0; candidate < sim->slot_count; ++candidate) {
+        if (sim->slots[candidate].id == completion.id &&
+            sim->slots[candidate].status == SLOT_EXECUTING &&
+            is_memory_unit(sim->slots[candidate].unit)) {
+            i = candidate;
+            break;
+        }
+    }
+    if (i == sim->slot_count) {
+        sim_error(error, 0, "Memory completion has no active station.");
+        return false;
+    }
+
+    SlotView *slot = &sim->slots[i];
+    CycleEvent cache_event = {
+        .kind = EVENT_CACHE_ACCESS, .id = slot->id, .pc = slot->pc,
+        .detail.cache = {
+            .hits = completion.blocks_hit,
+            .misses = completion.blocks_missed
+        }
+    };
+    if (!sim_event(sim, cache_event))
+        return false;
+    slot_event(sim, EVENT_EXEC_COMPLETE, slot);
+
+    if (completion.kind == MEM_LOAD) {
+        sim->pending_results[i] = completion.load_value;
+        slot->status = SLOT_WAITING_FOR_CDB;
+    } else {
+        if (!sim_event(sim, (CycleEvent){
+            .kind = EVENT_STORE_COMMIT, .id = slot->id, .pc = slot->pc
+        }))
+            return false;
+        free_slot(sim, i);
+    }
+    return true;
 }
 
 static size_t find_slot_by_id(const SimState *sim, InstructionId id, SlotStatus status)
@@ -469,6 +649,8 @@ SimStepResult tomasulo_advance(SimState *sim, SimError *error)
 {
     for (size_t i = 0; i < sim->slot_count; ++i)
         sim->occupied_at_start[i] = sim->slots[i].status != SLOT_FREE;
+    if (!poll_memory(sim, error))
+        return SIM_STEP_ERROR;
     write_back(sim);
     bool redirected;
     if (!resolve_branch(sim, &redirected, error) || !execute_instructions(sim, error))

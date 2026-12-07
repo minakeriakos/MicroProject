@@ -1,0 +1,5 @@
+ADDI R1, R0, #0
+ADDI R5, R0, #99
+LD R2, 0(R1)
+SW R5, 0(R1)
+LW R3, 0(R1)

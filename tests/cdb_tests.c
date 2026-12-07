@@ -55,8 +55,15 @@ int main(void)
     bool occupied[6] = {0};
     CycleEvent events[64] = {0};
     SimError error = {0};
+    MemoryConfig memory_config = {
+        .backing_bytes = 16, .cache_bytes = 8, .block_bytes = 4,
+        .hit_latency = 1, .miss_penalty = 2
+    };
+    Memory *memory = memory_create(&memory_config, NULL, 0, &error);
+    CHECK(memory != NULL);
     SimState sim = {
         .program = program, .program_count = 5, .next_issue_pc = 5,
+        .memory = memory,
         .slots = slots, .slot_count = 6,
         .pending_results = results, .eligible_cycle = eligible,
         .occupied_at_start = occupied, .events = events,
@@ -126,6 +133,7 @@ int main(void)
     sim.snapshot.event_count = 0;
     CHECK(tomasulo_advance(&sim, &error) == SIM_ADVANCED);
     CHECK(count_event(&sim, EVENT_CDB_WRITE) == 0);
+    memory_destroy(memory);
     puts("CDB arbitration and broadcast checks passed.");
     return 0;
 }

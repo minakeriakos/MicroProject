@@ -33,10 +33,17 @@ int main(void)
     bool occupied[8] = {0};
     CycleEvent events[64] = {0};
     SimError error = {0};
+    MemoryConfig memory_config = {
+        .backing_bytes = 16, .cache_bytes = 8, .block_bytes = 4,
+        .hit_latency = 1, .miss_penalty = 2
+    };
+    Memory *memory = memory_create(&memory_config, NULL, 0, &error);
+    CHECK(memory != NULL);
     SimState sim = {
         .program = program, .program_count = 1,
         /* No new instructions to issue during this test. */
         .next_issue_pc = 1, .next_id = 9,
+        .memory = memory,
         .slots = slots, .slot_count = 8, .integer_start = 0,
         .pending_results = results, .eligible_cycle = eligible,
         .occupied_at_start = occupied,
@@ -65,8 +72,9 @@ int main(void)
     eligible[4] = 12;
     /* 5: held instructions must not run. */
     slots[5].status = SLOT_HELD;
-    /* 6: memory buffers must not run through the arithmetic ALU. */
+    /* 6: a memory buffer cannot start before its eligible cycle. */
     slots[6].unit = BUFFER_LOAD;
+    eligible[6] = 12;
     /* 7: a completed instruction must not execute again. */
     slots[7].status = SLOT_WAITING_FOR_CDB;
     results[7] = (Value){.kind = VALUE_INT, .as.integer_bits = 42};
@@ -103,6 +111,7 @@ int main(void)
     CHECK(slots[1].status == SLOT_FREE);
     CHECK(event_count(&sim, EVENT_CDB_WRITE, 2) == 1);
 
+    memory_destroy(memory);
     puts("Execution readiness and timing checks passed.");
     return 0;
 }

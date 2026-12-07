@@ -1,5 +1,5 @@
 #include "sim_internal.h"
-
+#include "starter.h"
 #include <stdio.h>
 
 #define CHECK(condition) do { \
@@ -17,6 +17,67 @@ static size_t event_count(const SimState *sim, CycleEventKind kind,
         if (sim->events[i].kind == kind && sim->events[i].id == id)
             ++count;
     return count;
+}
+
+static int test_floating_point(void)
+{
+    SimError error = {0};
+
+    /* Create the assembly program. */
+    FILE *file = fopen("fp_test.asm", "w");
+    CHECK(file != NULL);
+
+    fputs("ADD.D F2, F0, F1\n"
+          "SUB.D F4, F2, F1\n"
+          "MUL.D F6, F2, F4\n"
+          "DIV.D F8, F6, F1\n", file);
+
+    fclose(file);
+
+    Program *program = program_load_file("fp_test.asm", &error);
+    remove("fp_test.asm");
+    CHECK(program != NULL);
+
+    SimConfig config = starter_config();
+
+    /* Initialize floating-point registers. */
+    SimInitialState initial = {0};
+    initial.fp[0] = 10.0;
+    initial.fp[1] = 2.0;
+
+    SimState *sim = sim_create(&config, program, &initial, &error);
+    program_destroy(program);
+    CHECK(sim != NULL);
+
+    /* Run the simulator. */
+    int cycles = 0;
+
+    while (!sim_snapshot(sim)->halted && cycles < 100) {
+        CHECK(sim_step(sim, &error) != SIM_STEP_ERROR);
+        cycles++;
+    }
+
+    CHECK(sim_snapshot(sim)->halted);
+
+    const CycleSnapshot *snapshot = sim_snapshot(sim);
+
+    /* Check arithmetic results. */
+    CHECK(snapshot->fp[2].value.as.fp == 12.0);
+    CHECK(snapshot->fp[4].value.as.fp == 10.0);
+    CHECK(snapshot->fp[6].value.as.fp == 120.0);
+    CHECK(snapshot->fp[8].value.as.fp == 60.0);
+
+    /* Check that destination tags are cleared. */
+    CHECK(snapshot->fp[2].producer == NO_INSTRUCTION_ID);
+    CHECK(snapshot->fp[4].producer == NO_INSTRUCTION_ID);
+    CHECK(snapshot->fp[6].producer == NO_INSTRUCTION_ID);
+    CHECK(snapshot->fp[8].producer == NO_INSTRUCTION_ID);
+
+    sim_destroy(sim);
+
+    puts("Floating-point numerical correctness checks passed.");
+
+    return 0;
 }
 
 int main(void)
@@ -113,5 +174,6 @@ int main(void)
 
     memory_destroy(memory);
     puts("Execution readiness and timing checks passed.");
+    CHECK(test_floating_point() == 0);
     return 0;
 }

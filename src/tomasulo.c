@@ -135,13 +135,14 @@ static bool issue_instruction(SimState *sim, SimError *error)
     UnitKind unit = get_unit_type(instruction->opcode);
     bool is_branch = unit == STATION_BRANCH;
     bool is_memory = unit == BUFFER_LOAD || unit == BUFFER_STORE;
-    bool is_integer = instruction->opcode == OP_ADDI ||
-                      instruction->opcode == OP_SUBI;
+    bool is_arithmetic = unit == STATION_INT ||
+                         unit == STATION_FP_ADD ||
+                         unit == STATION_FP_MUL;
     /* Behind an unresolved branch, instructions only reserve a held slot. */
     bool holding = branch_unit_busy(sim->branch);
 
     if (unit == UNIT_COUNT ||
-        (!holding && !is_branch && !is_memory && !is_integer)) {
+        (!holding && !is_branch && !is_memory && !is_arithmetic)) {
         sim_error(error, instruction->source_line,
                   "Scheduler does not support this instruction yet.");
         return false;

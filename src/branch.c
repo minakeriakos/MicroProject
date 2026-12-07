@@ -64,6 +64,7 @@ void branch_unit_destroy(BranchUnit *unit)
 
 void branch_unit_reset(BranchUnit *unit)
 {
+    if (!unit) return;
     for (size_t i = 0; i < unit->counter_count; i++) unit->counters[i] = unit->initial;
     unit->has_pending = false;
     unit->pending = (BranchPrediction){0};
@@ -72,20 +73,21 @@ void branch_unit_reset(BranchUnit *unit)
 
 BranchCounter branch_unit_counter(const BranchUnit *unit, Pc pc)
 {
+    if (!unit) return BR_WEAKLY_NOT_TAKEN;
     return pc < unit->counter_count ? unit->counters[pc] : unit->initial;
 }
 
-bool branch_unit_busy(const BranchUnit *unit) { return unit->has_pending; }
+bool branch_unit_busy(const BranchUnit *unit) { return unit && unit->has_pending; }
 
 const BranchPrediction *branch_unit_pending(const BranchUnit *unit)
 {
-    return unit->has_pending ? &unit->pending : NULL;
+    return unit && unit->has_pending ? &unit->pending : NULL;
 }
 
 bool branch_unit_issue(BranchUnit *unit, InstructionId id, Pc pc, Pc target,
                        Pc fallthrough, BranchPrediction *out)
 {
-    if (unit->has_pending || id == NO_INSTRUCTION_ID || pc >= unit->counter_count) return false;
+    if (!unit || unit->has_pending || id == NO_INSTRUCTION_ID || pc >= unit->counter_count) return false;
     unit->pending = branch_predict(unit->counters[pc], id, pc, target, fallthrough);
     unit->has_pending = true;
     unit->held_count = 0;
@@ -95,7 +97,7 @@ bool branch_unit_issue(BranchUnit *unit, InstructionId id, Pc pc, Pc target,
 
 bool branch_unit_hold(BranchUnit *unit, InstructionId id, Pc pc)
 {
-    if (!unit->has_pending || id <= unit->pending.id) return false;
+    if (!unit || !unit->has_pending || id <= unit->pending.id) return false;
     if (unit->held_count > 0 && id <= unit->held[unit->held_count - 1].id) return false;
     if (unit->held_count == unit->held_capacity) {
         size_t capacity = unit->held_capacity ? unit->held_capacity * 2 : 8;
@@ -108,16 +110,16 @@ bool branch_unit_hold(BranchUnit *unit, InstructionId id, Pc pc)
     return true;
 }
 
-size_t branch_unit_held_count(const BranchUnit *unit) { return unit->held_count; }
+size_t branch_unit_held_count(const BranchUnit *unit) { return unit ? unit->held_count : 0; }
 
 const HeldEntry *branch_unit_held_at(const BranchUnit *unit, size_t index)
 {
-    return index < unit->held_count ? &unit->held[index] : NULL;
+    return unit && index < unit->held_count ? &unit->held[index] : NULL;
 }
 
 bool branch_unit_resolve(BranchUnit *unit, bool actual_taken, BranchResolution *out)
 {
-    if (!unit->has_pending) return false;
+    if (!unit || !unit->has_pending) return false;
     BranchResolution resolution = branch_resolve(unit->counters[unit->pending.pc],
                                                  &unit->pending, actual_taken);
     unit->counters[unit->pending.pc] = resolution.updated_counter;
@@ -128,6 +130,7 @@ bool branch_unit_resolve(BranchUnit *unit, bool actual_taken, BranchResolution *
 
 static size_t drain_held(BranchUnit *unit, HeldEntry *out, size_t capacity)
 {
+    if (!unit) return 0;
     size_t count = unit->held_count;
     for (size_t i = 0; out && i < count && i < capacity; i++) out[i] = unit->held[i];
     unit->held_count = 0;

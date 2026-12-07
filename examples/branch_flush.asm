@@ -1,0 +1,7 @@
+ADDI R1, R0, #1
+ADDI R2, R0, #2
+BNE R1, R2, SKIP
+S.D F2, 0(R0)
+ADDI R5, R0, #7
+SKIP:
+ADDI R6, R0, #1

@@ -25,6 +25,11 @@ struct SimState {
     size_t event_capacity;
     CacheLineView *cache;
     Value *pending_results;
+    BranchUnit *branch;           /* P4: per-PC counters, pending branch, held entries */
+    HeldEntry *held_scratch;      /* P4: slot_count entries for recovery results */
+    bool branch_ready;            /* A branch finished executing last cycle. */
+    bool branch_taken;            /* Its actual direction. */
+    size_t branch_slot;           /* Station holding the unresolved branch. */
     bool failed;
     struct PipelineState *pipeline;   /* P5: private to pipeline.c */
 };
@@ -35,4 +40,4 @@ SimStepResult tomasulo_advance(SimState *sim, SimError *error);
 SimStepResult pipeline_advance(SimState *sim, SimError *error);
 void pipeline_destroy(SimState *sim);
 
-#endif
+#endif

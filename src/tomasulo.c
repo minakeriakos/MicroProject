@@ -85,6 +85,44 @@ static OperandView capture_operand(SimState *sim, RegisterRef reg)
 }
 
 
+/* Fills a station and installs the destination tag. Used by normal issue and
+ * by activation of held entries, so sources are always captured before the
+ * entry's own destination tag is written. */
+static void bind_slot(SimState *sim, size_t i, Pc pc, InstructionId id)
+{
+    const Instruction *instruction = &sim->program[pc];
+    SlotView *slot = &sim->slots[i];
+    RegisterView *destination = get_register(sim, instruction->dst);
+
+    *slot = (SlotView){
+        .unit = slot->unit,
+        .slot = slot->slot,
+        .status = SLOT_WAITING,
+        .id = id,
+        .pc = pc,
+        .opcode = instruction->opcode,
+        .operand = {
+            capture_operand(sim, instruction->src[0]), /* Vj, Qj */
+            capture_operand(sim, instruction->src[1])  /* Vk, Qk */
+        },
+        .execution_cycles_left = sim->config.latency[instruction->opcode]
+    };
+
+    /* Execution cannot begin in the issue or activation cycle. */
+    sim->eligible_cycle[i] = sim->snapshot.cycle + 1;
+
+    /* Assign the destination register's producer tag (R0 stays fixed). */
+    if (destination != NULL &&
+        (destination->reg.bank != REG_INT || destination->reg.index != 0)) {
+        destination->producer = id;
+    }
+}
+
+static void issue_stall(SimState *sim, Pc pc, StallReason reason)
+{
+    sim_event(sim, (CycleEvent){.kind = EVENT_ISSUE_STALL, .pc = pc, .stall = reason});
+}
+
 static bool issue_instruction(SimState *sim, SimError *error)
 {
     if (sim->next_issue_pc >= sim->program_count)
@@ -92,65 +130,71 @@ static bool issue_instruction(SimState *sim, SimError *error)
 
     Pc pc = sim->next_issue_pc;
     const Instruction *instruction = &sim->program[pc];
+    UnitKind unit = get_unit_type(instruction->opcode);
+    bool is_branch = unit == STATION_BRANCH;
+    /* Behind an unresolved branch, instructions only reserve a held slot. */
+    bool holding = branch_unit_busy(sim->branch);
 
-    if (instruction->opcode != OP_ADDI &&
-        instruction->opcode != OP_SUBI) {
-
+    if (unit == UNIT_COUNT ||
+        (!holding && !is_branch &&
+         instruction->opcode != OP_ADDI && instruction->opcode != OP_SUBI)) {
         sim_error(error, instruction->source_line,
-                  "Starter scheduler supports ADDI and SUBI.");
+                  "Scheduler supports ADDI, SUBI and branches so far.");
         return false;
     }
 
-    /* Find an available integer reservation station. */
-    UnitKind unit = get_unit_type(instruction->opcode);
-    size_t i = find_free_slot(sim, unit);
-    /* Stall if no suitable station is available. */
-    if (i == sim->slot_count) {
-        sim_event(sim, (CycleEvent){
-            .kind = EVENT_ISSUE_STALL,
-            .pc = sim->next_issue_pc,
-            .stall = STALL_NO_SLOT
-        });
-
+    /* Only one unresolved branch: a second branch waits at the queue head. */
+    if (is_branch && holding) {
+        issue_stall(sim, pc, STALL_UNRESOLVED_BRANCH);
         return true;
     }
 
-    SlotView *slot = &sim->slots[i];
-    RegisterView *destination =
-    get_register(sim, instruction->dst);
-
-    /* Fill the selected reservation station. */
-    *slot = (SlotView){
-        .unit = unit,
-        .slot = slot->slot,
-        .status = SLOT_WAITING,
-        .id = sim->next_id++,
-        .pc = pc,
-        .opcode = instruction->opcode,
-        .operand = {
-            capture_operand(sim, instruction->src[0]), // Vj, Qj
-            capture_operand(sim, instruction->src[1])  // Vk, Qk
-},
-        .execution_cycles_left =
-            sim->config.latency[instruction->opcode]
-    };
-
-    /* Execution cannot begin in the issue cycle. */
-    sim->eligible_cycle[i] = sim->snapshot.cycle + 1;
-
-    /* Assign the destination register's producer tag. */
-    if (destination != NULL) {
-    if (destination->reg.bank != REG_INT ||
-        destination->reg.index != 0) {
-
-        destination->producer = slot->id;
+    if (is_branch && (sim->config.latency[instruction->opcode] == 0 ||
+                      instruction->target > sim->program_count)) {
+        sim_error(error, instruction->source_line,
+                  "Branch needs a positive latency and a valid target.");
+        return false;
     }
-}
 
-    ++sim->next_issue_pc;
+    size_t i = find_free_slot(sim, unit);
+    if (i == sim->slot_count) {
+        issue_stall(sim, pc, STALL_NO_SLOT);
+        return true;
+    }
 
-    slot_event(sim, EVENT_ISSUE, slot);
+    if (holding) {
+        InstructionId id = sim->next_id;
+        if (!branch_unit_hold(sim->branch, id, pc)) {
+            sim_error(error, instruction->source_line, "Could not reserve a held slot.");
+            return false;
+        }
+        ++sim->next_id;
+        SlotView *slot = &sim->slots[i];
+        *slot = (SlotView){.unit = slot->unit, .slot = slot->slot, .status = SLOT_HELD,
+                           .id = id, .pc = pc, .opcode = instruction->opcode};
+        ++sim->next_issue_pc;
+        slot_event(sim, EVENT_HELD, slot);
+        return true;
+    }
 
+    InstructionId id = sim->next_id++;
+    bind_slot(sim, i, pc, id);
+    slot_event(sim, EVENT_ISSUE, &sim->slots[i]);
+
+    if (is_branch) {
+        BranchPrediction prediction;
+        if (!branch_unit_issue(sim->branch, id, pc, instruction->target, pc + 1, &prediction)) {
+            sim_error(error, instruction->source_line, "Branch unit rejected the branch.");
+            return false;
+        }
+        sim->branch_slot = i;
+        /* Fetch continues down the predicted path; its entries are held. */
+        sim->next_issue_pc = prediction.predicted_next;
+        sim_event(sim, (CycleEvent){.kind = EVENT_BRANCH_PREDICT, .id = id, .pc = pc,
+                                    .detail.prediction = prediction});
+    } else {
+        ++sim->next_issue_pc;
+    }
     return true;
 }
 
@@ -162,6 +206,10 @@ static size_t select_cdb_winner(const SimState *sim){
 
         /* Skip instructions that have not finished. */
         if (sim->slots[i].status != SLOT_WAITING_FOR_CDB)
+            continue;
+
+        /* A finished branch waits for resolution, not for the CDB. */
+        if (sim->slots[i].unit == STATION_BRANCH)
             continue;
 
         /* Select the first completed instruction. */
@@ -269,13 +317,21 @@ static bool operands_ready(const Instruction *instruction, const SlotView *slot)
     return true;
 }
 
+static bool execute_branch(SimState *sim, size_t i, SimError *error);
+
 static bool execute_instructions(SimState *sim, SimError *error)
 {
     /* Check every station. */
     for (size_t i = 0; i < sim->slot_count; ++i) {
         SlotView *slot = &sim->slots[i];
 
-        /* Skip branch stations and memory buffers. */
+        if (slot->unit == STATION_BRANCH) {
+            if (!execute_branch(sim, i, error))
+                return false;
+            continue;
+        }
+
+        /* Skip memory buffers (P3). */
         if (!is_arithmetic_unit(slot->unit))
             continue;
 
@@ -318,14 +374,110 @@ static bool execute_instructions(SimState *sim, SimError *error)
     return true;
 }
 
+static void free_slot(SimState *sim, size_t i)
+{
+    sim->slots[i] = (SlotView){.unit = sim->slots[i].unit, .slot = sim->slots[i].slot,
+                               .status = SLOT_FREE, .pc = NO_PC};
+    sim->pending_results[i] = (Value){0};
+    sim->eligible_cycle[i] = 0;
+}
+
+static size_t find_slot_by_id(const SimState *sim, InstructionId id, SlotStatus status)
+{
+    for (size_t i = 0; i < sim->slot_count; ++i) {
+        if (sim->slots[i].id == id && sim->slots[i].status == status)
+            return i;
+    }
+    return sim->slot_count;
+}
+
+/* Phase 3 for a branch station: when it finishes, record the actual direction.
+ * Resolution happens at the start of the next cycle. */
+static bool execute_branch(SimState *sim, size_t i, SimError *error)
+{
+    SlotView *slot = &sim->slots[i];
+    const Instruction *instruction = &sim->program[slot->pc];
+
+    if (slot->status == SLOT_WAITING && sim->eligible_cycle[i] <= sim->snapshot.cycle &&
+        operands_ready(instruction, slot)) {
+        slot->status = SLOT_EXECUTING;
+        slot_event(sim, EVENT_EXEC_START, slot);
+    }
+    if (slot->status != SLOT_EXECUTING || --slot->execution_cycles_left != 0)
+        return true;
+
+    bool taken;
+    if (!isa_branch_taken(instruction, slot->operand[0].value, slot->operand[1].value,
+                          &taken, error))
+        return false;
+    sim->branch_taken = taken;
+    sim->branch_ready = true;
+    slot->status = SLOT_WAITING_FOR_CDB;
+    slot_event(sim, EVENT_EXEC_COMPLETE, slot);
+    return true;
+}
+
+/* Phase 2: apply last cycle's branch outcome. A correct path activates held
+ * entries in ID order; a redirect flushes them and moves fetch to the corrected
+ * PC. Sets *redirected so issue resumes only the following cycle. */
+static bool resolve_branch(SimState *sim, bool *redirected, SimError *error)
+{
+    *redirected = false;
+    if (!sim->branch_ready)
+        return true;
+    sim->branch_ready = false;
+
+    BranchResolution resolution;
+    size_t count = 0;
+    bool flushed = false;
+    Pc branch_pc = sim->slots[sim->branch_slot].pc;
+    if (!branch_unit_recover(sim->branch, sim->branch_taken, &resolution,
+                             sim->held_scratch, sim->slot_count, &count, &flushed)) {
+        sim_error(error, 0, "Branch finished with no pending branch.");
+        return false;
+    }
+
+    sim_event(sim, (CycleEvent){.kind = EVENT_BRANCH_RESOLVE, .id = resolution.branch_id,
+                                .pc = branch_pc, .detail.resolution = resolution});
+    slot_event(sim, EVENT_RELEASE, &sim->slots[sim->branch_slot]);
+    free_slot(sim, sim->branch_slot);
+
+    for (size_t k = 0; k < count; ++k) {
+        HeldEntry entry = sim->held_scratch[k];
+        size_t i = find_slot_by_id(sim, entry.id, SLOT_HELD);
+        if (i == sim->slot_count) {
+            sim_error(error, 0, "Held entry has no station.");
+            return false;
+        }
+        if (flushed) {
+            slot_event(sim, EVENT_FLUSH, &sim->slots[i]);
+            free_slot(sim, i);
+        } else {
+            bind_slot(sim, i, entry.pc, entry.id);
+            slot_event(sim, EVENT_ISSUE, &sim->slots[i]);
+        }
+    }
+
+    if (flushed) {
+        sim->next_issue_pc = resolution.correct_next;
+        *redirected = true;
+    }
+    return true;
+}
+
 SimStepResult tomasulo_advance(SimState *sim, SimError *error)
 {
     for (size_t i = 0; i < sim->slot_count; ++i)
         sim->occupied_at_start[i] = sim->slots[i].status != SLOT_FREE;
     write_back(sim);
-    /* Branch resolution will be integrated here with P4. */
-    if (!execute_instructions(sim, error) || !issue_instruction(sim, error))
+    bool redirected;
+    if (!resolve_branch(sim, &redirected, error) || !execute_instructions(sim, error))
         return SIM_STEP_ERROR;
+    /* After a redirect, issue resumes the following cycle. */
+    if (!redirected && !issue_instruction(sim, error))
+        return SIM_STEP_ERROR;
+    const BranchPrediction *pending = branch_unit_pending(sim->branch);
+    sim->snapshot.pending_branch = pending ? *pending : (BranchPrediction){0};
     return SIM_ADVANCED;
 }
 

@@ -67,6 +67,12 @@ static bool initialize_buffers(SimState *sim, const Program *program,
         return false;
     }
     sim->program_count = program_instruction_count(program);
+    sim->branch = branch_unit_create(sim->program_count, sim->config.initial_branch_counter);
+    sim->held_scratch = calloc(sim->slot_count, sizeof *sim->held_scratch);
+    if (!sim->branch || !sim->held_scratch) {
+        sim_error(error, 0, "Could not allocate branch recovery storage.");
+        return false;
+    }
     sim->queue = calloc(sim->config.queue_capacity, sizeof *sim->queue);
     if (sim->program_count) {
         sim->program = calloc(sim->program_count, sizeof *sim->program);
@@ -131,6 +137,8 @@ void sim_destroy(SimState *sim)
         free(sim->eligible_cycle);
         free(sim->occupied_at_start);
         free(sim->events);
+        branch_unit_destroy(sim->branch);
+        free(sim->held_scratch);
         free(sim);
     }
 }
@@ -156,6 +164,10 @@ bool sim_reset(SimState *sim, SimError *error)
     sim->next_issue_pc = 0;
     sim->next_id = 1;
     sim->failed = false;
+    branch_unit_reset(sim->branch);
+    sim->branch_ready = false;
+    sim->branch_taken = false;
+    sim->branch_slot = 0;
     size_t index = 0;
     for (size_t unit = 0; unit < UNIT_COUNT; ++unit) {
         for (size_t j = 0; j < sim->config.capacity[unit]; ++j, ++index) {

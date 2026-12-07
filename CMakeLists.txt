@@ -58,6 +58,13 @@ if(BUILD_TESTING)
     enable_warnings(branch_tests)
     add_test(NAME branch_unit COMMAND branch_tests)
 
+    add_executable(branch_recovery_tests tests/branch_recovery_tests.c)
+    target_link_libraries(branch_recovery_tests PRIVATE tomasulo_core)
+    enable_warnings(branch_recovery_tests)
+    add_test(NAME branch_recovery COMMAND branch_recovery_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/examples/branch_loop.asm"
+        "${CMAKE_CURRENT_SOURCE_DIR}/examples/branch_flush.asm")
+
     add_executable(pipeline_tests tests/pipeline_tests.c)
     target_link_libraries(pipeline_tests PRIVATE tomasulo_core)
     enable_warnings(pipeline_tests)

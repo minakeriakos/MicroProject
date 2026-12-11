@@ -14,7 +14,7 @@
 #include <ctype.h>
 
 enum { UI_OPEN=101, UI_STEP, UI_RESET, UI_RUN, UI_MODE, UI_APPLY, UI_VIEW, UI_SETTINGS, UI_TIMING };
-typedef struct { InstructionId id; Pc pc; Cycle issue, start, end, write; bool flushed; } Timing;
+typedef struct { InstructionId id; Pc pc; Cycle issue, start, end, write; bool flushed, memory_active; Cycle decoded, forwarded; unsigned char *cells; size_t cell_cap; } Timing;
 typedef struct {
     SimState *sim;
     Program *program;
@@ -26,6 +26,8 @@ typedef struct {
     SimConfig config;
     unsigned counter;
     size_t hits, misses;
+    Cycle timing_last_cycle;
+    int timing_last_cols;
 } App;
 
 static void append(char *buffer, size_t capacity, size_t *used, const char *format, ...)
@@ -190,86 +192,102 @@ static void group(HDC dc,App *app,const CycleSnapshot *v,UnitKind u,int x,int y,
         }y+=132;
     }
 }
-/* Regular mode: display actual scheduler phases, not invented IF/ID/MEM stages. */
-static int pipeline_lane(const SlotView *s)
-{
-    if(s->status==SLOT_WAITING) return 0;
-    if(s->status==SLOT_EXECUTING) return 1;
-    if(s->status==SLOT_WAITING_FOR_CDB) return 2;
-    return -1;
-}
+/* Lecture-style datapath: stage occupancy comes from recorded backend events. */
 static void regular_diagram(HWND w,HDC dc,RECT r,App *app,const CycleSnapshot *v,int width)
 {
-    char t[256],ins[160],val[48];
-    int col=(width-48)/2, rx=32+col, top=64, qh=264;
-    int count[3]={0};
-    for(size_t i=0;i<v->slot_count;i++){int k=pipeline_lane(&v->slots[i]);if(k>=0)count[k]++;}
-    int max=count[0];if(count[1]>max)max=count[1];if(count[2]>max)max=count[2];if(max<1)max=1;
-    int y=top+qh+48, laneh=48+max*94, by=y+laneh+38, bottom=by+260;
-    SCROLLINFO si={.cbSize=sizeof si,.fMask=SIF_RANGE|SIF_PAGE,.nMin=0,.nMax=bottom,.nPage=(UINT)r.bottom};
+    const char *titles[]={"IF - Fetch","ID - Decode","EX - Execute","MEM - Memory","WB - Writeback"};
+    const char *hardware[]={"Instruction memory","Register files / control","Integer ALU / FP units","Data cache / memory","Register write port"};
+    COLORREF colors[]={RGB(226,232,240),RGB(226,232,240),RGB(191,219,254),RGB(233,213,255),RGB(187,247,208)};
+    int x[5],cw[5],counts[5]={0},base=width-112,top=122; char t[256],ins[128],val[48];
+    int weights[]={18,19,27,19,17};int pos=16;
+    for(int k=0;k<5;k++){x[k]=pos;cw[k]=base*weights[k]/100;pos+=cw[k]+20;}
+    for(size_t i=0;i<app->history_count;i++){Timing *a=&app->history[i];unsigned k=v->cycle<a->cell_cap?a->cells[v->cycle]:0;if(k>=1&&k<=5)counts[k-1]++;else if(k==6)counts[1]++;else if(k==8)counts[3]++;}
+    int max=1;for(int k=0;k<5;k++)if(counts[k]>max)max=counts[k];
+    int lanes[4]={0}, lane_count[4]={0};
+    for(size_t i=0;i<app->history_count;i++){Timing *a=&app->history[i];if(v->cycle>=a->cell_cap||a->cells[v->cycle]!=3)continue;const Instruction *in=program_instruction_at(app->program,a->pc);if(!in)continue;const char *op=isa_opcode_name(in->opcode);int u=(!strncmp(op,"ADD.",4)||!strncmp(op,"SUB.",4))?1:!strncmp(op,"MUL.",4)?2:!strncmp(op,"DIV.",4)?3:0;lane_count[u]++;}
+    int exheight=88;for(int u=0;u<4;u++){lanes[u]=exheight;exheight+=27+(lane_count[u]?lane_count[u]:1)*62;}
+    int h=100+max*62;if(h<exheight+8)h=exheight+8;int bottom=top+h, regy=bottom+108;
+    SCROLLINFO si={.cbSize=sizeof si,.fMask=SIF_RANGE|SIF_PAGE,.nMin=0,.nMax=regy+245,.nPage=(UINT)r.bottom};
     SetScrollInfo(w,SB_VERT,&si,TRUE);SetViewportOrgEx(dc,0,-GetScrollPos(w,SB_VERT),NULL);
-    card(dc,16,top,col,qh,WHITE);label(dc,28,top+8,col-24,26,"Instruction queue",19,1,INK);
-    for(size_t i=0;i<v->queue_count&&i<8;i++){
-        instruction_text(&v->queue[i].instruction,t,sizeof t);
-        if(i==0)card(dc,26,top+40+(int)i*25,col-20,24,RGB(219,234,254));
-        label(dc,36,top+40+(int)i*25,col-40,24,t,15,0,INK);
-    }
-    snprintf(t,sizeof t,"%zu entries",v->queue_count);label(dc,28,top+qh-23,col-24,20,t,12,0,MUTED);
-    card(dc,rx,top,col,qh,WHITE);label(dc,rx+12,top+8,col-24,26,"Register file",19,1,INK);
-    label(dc,rx+14,top+38,col/3,20,"Register",13,1,MUTED);label(dc,rx+col/3,top+38,col/3,20,"Value",13,1,MUTED);label(dc,rx+2*col/3,top+38,col/3-12,20,"Pending ID",13,1,MUTED);
-    for(int i=0;i<6;i++){
-        int j=i==0?1:i==1?2:i==2?0:i==3?2:i==4?4:6;
-        const RegisterView *reg=i<2?&v->integer[j]:&v->fp[j];int yy=top+60+i*25;
-        snprintf(t,sizeof t,"%c%d",i<2?'R':'F',j);label(dc,rx+14,yy,col/4,23,t,15,1,INK);
-        value_text(reg->value,val,sizeof val);label(dc,rx+col/3,yy,col/3,23,val,15,0,INK);
-        snprintf(t,sizeof t,"%" PRIu64,reg->producer);label(dc,rx+2*col/3,yy,col/3-12,23,t,15,0,reg->producer?RGB(146,64,14):MUTED);
-    }
-    int lw=(width-64)/3;
-    const char *titles[]={"Issued / waiting","Execution","Awaiting writeback"};
-    SlotStatus states[]={SLOT_WAITING,SLOT_EXECUTING,SLOT_WAITING_FOR_CDB};
-    int cx=16+lw/2;
-    wire(dc,16+col/2,top+qh,16+col/2,y-18,MUTED);wire(dc,16+col/2,y-18,cx,y-18,MUTED);arrow(dc,cx,y-18,y-3,MUTED);
-    for(int k=0;k<3;k++){
-        int x=16+k*(lw+16);card(dc,x,y,lw,laneh,WHITE);label(dc,x+12,y+5,lw-24,30,titles[k],18,1,INK);
-        if(!count[k])label(dc,x+12,y+44,lw-24,30,"Empty",15,0,MUTED);
-        InstructionId last=0;
-        for(int n=0;n<count[k];n++){
-            const SlotView *sl=NULL;
-            for(size_t i=0;i<v->slot_count;i++){const SlotView *a=&v->slots[i];if(pipeline_lane(a)==k&&a->id>last&&(!sl||a->id<sl->id))sl=a;}
-            if(!sl)break;
-            last=sl->id;
-            int yy=y+40+n*94;card(dc,x+8,yy,lw-16,86,slot_color(states[k]));
-            const Instruction *in=program_instruction_at(app->program,sl->pc);if(in)instruction_text(in,ins,sizeof ins);else strcpy(ins,"-");
-            snprintf(t,sizeof t,"ID: %" PRIu64 " | %s",sl->id,unit_name(sl->unit));label(dc,x+16,yy+4,lw-32,20,t,13,1,accent(states[k]));
-            label(dc,x+16,yy+24,lw-32,26,ins,16,1,INK);
-            if(k==1)snprintf(t,sizeof t,"Left: %" PRIu64,sl->execution_cycles_left);else if(k==2)strcpy(t,"Execution complete");else strcpy(t,"Waiting to start");
-            label(dc,x+16,yy+54,lw-32,24,t,14,0,MUTED);
+    card(dc,16,62,width-32,44,WHITE);snprintf(t,sizeof t,"Next fetch PC: %zu   |   Branch predictor: %u%u",v->next_fetch_pc,(app->counter>>1)&1,app->counter&1);label(dc,28,62,width-56,44,t,16,1,INK);
+    for(int k=0;k<5;k++){
+        card(dc,x[k],top,cw[k],h,WHITE);card(dc,x[k],top,cw[k],34,RGB(30,41,59));label(dc,x[k]+8,top,cw[k]-16,34,titles[k],15,1,WHITE);
+        label(dc,x[k]+8,top+38,cw[k]-16,25,hardware[k],13,1,INK);
+        if(k==2)label(dc,x[k]+8,top+63,cw[k]-16,22,"ALU | ADD/SUB | MUL | DIV",12,0,MUTED);
+        if(k==2){const char *units[]={"Integer ALU / address / branch","FP Adder","FP Multiplier","FP Divider"};for(int u=0;u<4;u++){card(dc,x[k]+5,top+lanes[u],cw[k]-10,23,RGB(226,232,240));label(dc,x[k]+10,top+lanes[u],cw[k]-20,23,units[u],12,1,INK);if(!lane_count[u])label(dc,x[k]+10,top+lanes[u]+27,cw[k]-20,25,"Idle",12,0,MUTED);}}
+        if(k!=2&&!counts[k])label(dc,x[k]+8,top+90,cw[k]-16,25,"Idle",14,0,MUTED);
+        int n=0, used[4]={0};
+        for(size_t i=0;i<app->history_count;i++){
+            Timing *a=&app->history[i];unsigned s=v->cycle<a->cell_cap?a->cells[v->cycle]:0;
+            if(s!=(unsigned)(k+1)&&!(k==1&&s==6)&&!(k==3&&s==8))continue;
+            const Instruction *in=program_instruction_at(app->program,a->pc);if(in)instruction_text(in,ins,sizeof ins);else strcpy(ins,"-");
+            int yy=top+88+n++*62;if(k==2&&in){const char *op=isa_opcode_name(in->opcode);int u=(!strncmp(op,"ADD.",4)||!strncmp(op,"SUB.",4))?1:!strncmp(op,"MUL.",4)?2:!strncmp(op,"DIV.",4)?3:0;yy=top+lanes[u]+27+used[u]++*62;}card(dc,x[k]+5,yy,cw[k]-10,57,(s==6||s==8)?RGB(254,240,138):colors[k]);
+            snprintf(t,sizeof t,"#%" PRIu64 " %s",a->id,ins);label(dc,x[k]+10,yy+2,cw[k]-20,26,t,13,1,INK);
+            strcpy(t,s==6?"ID Stall":s==8?"MEM Wait":titles[k]);if(k==3&&s!=8&&a->memory_active)strcpy(t,"Memory access pending");
+            if(k==2&&in){unsigned ex=0;for(size_t c=1;c<=v->cycle&&c<a->cell_cap;c++)if(a->cells[c]==3)ex++;const char *op=isa_opcode_name(in->opcode);char p=!strncmp(op,"ADD.",4)||!strncmp(op,"SUB.",4)?'A':!strncmp(op,"MUL.",4)?'M':!strncmp(op,"DIV.",4)?'D':0;if(p)snprintf(t,sizeof t,"%c%u / %" PRIu64,p,ex,app->config.latency[in->opcode]);}
+            if(k==4)for(size_t j=0;j<v->event_count;j++)if(v->events[j].id==a->id&&v->events[j].kind==EVENT_CDB_WRITE){value_text(v->events[j].detail.writeback.value,val,sizeof val);snprintf(t,sizeof t,"Result: %s",val);}
+            label(dc,x[k]+10,yy+29,cw[k]-20,24,t,12,0,INK);
         }
-        if(k<2){int xx=x+lw,yy=y+22;wire(dc,xx,yy,xx+16,yy,MUTED);wire(dc,xx+10,yy-4,xx+16,yy,MUTED);wire(dc,xx+10,yy+4,xx+16,yy,MUTED);}
+        if(k<4){int a=x[k]+cw[k],b=x[k+1],y=top+52;wire(dc,a,y,b,y,MUTED);wire(dc,b-5,y-4,b,y,MUTED);wire(dc,b-5,y+4,b,y,MUTED);}
     }
-    arrow(dc,16+2*(lw+16)+lw/2,y+laneh,by,MUTED);
-    card(dc,16,by,width-32,62,RGB(30,41,59));label(dc,30,by+4,width-60,26,"In-order writeback",19,1,WHITE);
-    strcpy(t,"Idle");for(size_t i=0;i<v->event_count;i++){const CycleEvent *e=&v->events[i];if(e->kind==EVENT_CDB_WRITE){value_text(e->detail.writeback.value,val,sizeof val);snprintf(t,sizeof t,"ID: %" PRIu64 " | Value: %s",e->id,val);break;}}
-    label(dc,30,by+30,width-60,24,t,16,1,WHITE);
-    int edge=width-6;wire(dc,width-16,by+30,edge,by+30,MUTED);wire(dc,edge,by+30,edge,top+qh/2,MUTED);wire(dc,edge,top+qh/2,rx+col,top+qh/2,MUTED);
-    y=by+74;card(dc,16,y,width-32,58,WHITE);strcpy(t,"Issue: no stall reported");
-    for(size_t i=0;i<v->event_count;i++){const CycleEvent *e=&v->events[i];if(e->kind==EVENT_ISSUE_STALL){snprintf(t,sizeof t,"Issue stalled | PC: %zu | %s",e->pc,stall_name(e->stall));break;}}
-    label(dc,30,y+4,width-60,48,t,17,1,INK);
-    y+=70;card(dc,16,y,width-32,58,WHITE);snprintf(t,sizeof t,"Cache hits: %zu   |   Cache misses: %zu",app->hits,app->misses);label(dc,30,y+4,width-60,48,t,17,1,INK);
-    SetViewportOrgEx(dc,0,0,NULL);card(dc,0,0,width,54,BG);card(dc,16,6,width-32,42,RGB(30,41,59));
-    snprintf(t,sizeof t,"Cycle: %" PRIu64 "  |  Regular pipeline  |  %s",v->cycle,v->halted?"Halted":"Ready");label(dc,30,6,width-60,42,t,24,1,WHITE);
+    int ex=x[2]+cw[2]/2,mem=x[3]+cw[3]/2,wb=x[4]+cw[4]/2,id=x[1]+cw[1]/2;
+    bool forwarding=false;for(size_t i=0;i<app->history_count;i++)if(app->history[i].forwarded==v->cycle&&v->cycle)forwarding=true;COLORREF orange=forwarding?RGB(22,163,74):MUTED;wire(dc,mem,bottom,mem,bottom+24,orange);wire(dc,mem,bottom+24,ex,bottom+24,orange);wire(dc,ex,bottom+24,ex,bottom,orange);wire(dc,ex-4,bottom+6,ex,bottom,orange);wire(dc,ex+4,bottom+6,ex,bottom,orange);
+    label(dc,ex,bottom+27,mem-ex+100,22,forwarding?"Forwarding active (decode)":"Forwarding path",13,1,orange);
+    wire(dc,wb,bottom,wb,bottom+65,MUTED);wire(dc,wb,bottom+65,id,bottom+65,MUTED);wire(dc,id,bottom+65,id,bottom,MUTED);wire(dc,id-4,bottom+6,id,bottom,MUTED);wire(dc,id+4,bottom+6,id,bottom,MUTED);
+    label(dc,id+8,bottom+67,wb-id,22,"Register writeback path",13,1,MUTED);
+    card(dc,16,regy,width-32,44,WHITE);strcpy(t,"Hazard detection: no stall reported");for(size_t i=0;i<v->event_count;i++)if(v->events[i].kind==EVENT_ISSUE_STALL||v->events[i].kind==EVENT_MEMORY_WAIT){snprintf(t,sizeof t,"Hazard detection: %s",stall_name(v->events[i].stall));break;}label(dc,28,regy,width-56,44,t,16,1,INK);
+    card(dc,16,regy+54,width-32,44,WHITE);snprintf(t,sizeof t,"Data cache | Hits: %zu | Misses: %zu",app->hits,app->misses);label(dc,28,regy+54,width-56,44,t,16,1,INK);
+    card(dc,16,regy+108,width-32,110,WHITE);label(dc,28,regy+110,width-56,25,"Register files",16,1,INK);
+    for(int i=0;i<6;i++){int j=i<2?i+1:(i-2)*2;const RegisterView *a=i<2?&v->integer[j]:&v->fp[j];value_text(a->value,val,sizeof val);snprintf(t,sizeof t,"%c%d = %s",i<2?'R':'F',j,val);label(dc,28+(i%3)*(width-56)/3,regy+138+(i/3)*30,(width-56)/3,28,t,15,0,INK);}
+    SetViewportOrgEx(dc,0,0,NULL);card(dc,0,0,width,54,BG);card(dc,16,6,width-32,42,RGB(30,41,59));snprintf(t,sizeof t,"Cycle: %" PRIu64 " | Regular pipeline | %s",v->cycle,v->halted?"Halted":"Ready");label(dc,30,6,width-60,42,t,24,1,WHITE);
 }
 
+/* Timing cells are recorded from backend events, not inferred stage durations. */
+static void pipeline_timing(HWND w,HDC dc,RECT r,App *app,const CycleSnapshot *v)
+{
+    int cw=68,rh=32,left=270,top=92;
+    int cols=(r.right-left-16)/cw;if(cols<1)cols=1;
+    int rows=(r.bottom-top-12)/rh;if(rows<1)rows=1;
+    int total=(int)(v->cycle>1000000?1000000:v->cycle);
+    SCROLLINFO h={.cbSize=sizeof h,.fMask=SIF_RANGE|SIF_PAGE,.nMin=0,.nMax=total?total-1:0,.nPage=(UINT)cols};
+    SCROLLINFO q={.cbSize=sizeof q,.fMask=SIF_RANGE|SIF_PAGE,.nMin=0,.nMax=app->history_count?(int)app->history_count-1:0,.nPage=(UINT)(rows>1?rows-1:1)};
+    SetScrollInfo(w,SB_HORZ,&h,TRUE);SetScrollInfo(w,SB_VERT,&q,TRUE);
+    /* Follow the newest cycle on simulation progress or resize, but allow manual scrolling. */
+    if(app->timing_last_cycle!=v->cycle || app->timing_last_cols!=cols){
+        SetScrollPos(w,SB_HORZ,total>cols?total-cols:0,TRUE);
+        app->timing_last_cycle=v->cycle;app->timing_last_cols=cols;
+    }
+    int first=GetScrollPos(w,SB_HORZ)+1, row=GetScrollPos(w,SB_VERT);
+    char t[160];snprintf(t,sizeof t,"Regular pipeline | Timing sequence | Cycle %" PRIu64,v->cycle);
+    card(dc,8,6,r.right-16,42,RGB(30,41,59));label(dc,20,6,r.right-40,42,t,22,1,WHITE);
+    const char *names[]={"","IF","ID","EX","MEM","WB","Stall","Flush","MEM Wait"};
+    COLORREF colors[]={WHITE,RGB(226,232,240),RGB(226,232,240),RGB(191,219,254),RGB(233,213,255),RGB(187,247,208),RGB(254,240,138),RGB(254,202,202),RGB(254,240,138)};
+    for(int k=1;k<=7;k++){card(dc,12+(k-1)*72,54,66,25,colors[k]);label(dc,18+(k-1)*72,54,60,25,names[k],13,1,INK);}
+    label(dc,12,top-4,left-16,rh,"ID / Instruction",15,1,INK);
+    for(int j=0;j<cols&&first+j<=total;j++){snprintf(t,sizeof t,"%d",first+j);label(dc,left+j*cw+8,top-4,cw-8,rh,t,14,1,INK);}
+    for(int i=0;i<rows-1 && (size_t)(row+i)<app->history_count;i++){
+        Timing *a=&app->history[row+i];int y=top+(i+1)*rh;char ins[128]="-";
+        const Instruction *in=program_instruction_at(app->program,a->pc);if(in)instruction_text(in,ins,sizeof ins);
+        snprintf(t,sizeof t,"%" PRIu64 "  %s",a->id,ins);label(dc,12,y,left-16,rh,t,14,1,INK);
+        unsigned ex=0;for(int c=1;c<first && (size_t)c<a->cell_cap;c++)if(a->cells[c]==3)ex++;
+        for(int j=0;j<cols&&first+j<=total;j++){size_t c=(size_t)(first+j);unsigned k=c<a->cell_cap?a->cells[c]:0;if(!k)continue;
+            const char *name=names[k];if(k==6)name="ID Stall";if(k==3){ex++;if(in){const char *op=isa_opcode_name(in->opcode);char prefix=0;if(!strncmp(op,"ADD.",4)||!strncmp(op,"SUB.",4))prefix='A';else if(!strncmp(op,"MUL.",4))prefix='M';else if(!strncmp(op,"DIV.",4))prefix='D';if(prefix){snprintf(t,sizeof t,"%c%u",prefix,ex);name=t;}}}
+            card(dc,left+j*cw,y+2,cw-3,rh-4,colors[k]);label(dc,left+j*cw+5,y,cw-7,rh,name,13,1,INK);
+        }
+    }
+}
 static LRESULT CALLBACK diagram_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp)
 {
-    if(msg==WM_VSCROLL){SCROLLINFO si={.cbSize=sizeof si,.fMask=SIF_ALL};GetScrollInfo(w,SB_VERT,&si);int pos=si.nPos;switch(LOWORD(wp)){case SB_LINEUP:pos-=40;break;case SB_LINEDOWN:pos+=40;break;case SB_PAGEUP:pos-=(int)si.nPage;break;case SB_PAGEDOWN:pos+=(int)si.nPage;break;case SB_THUMBTRACK:pos=si.nTrackPos;break;}SetScrollPos(w,SB_VERT,pos,TRUE);InvalidateRect(w,NULL,FALSE);return 0;}
-    if(msg==WM_MOUSEWHEEL){int pos=GetScrollPos(w,SB_VERT)-GET_WHEEL_DELTA_WPARAM(wp);SetScrollPos(w,SB_VERT,pos,TRUE);InvalidateRect(w,NULL,FALSE);return 0;}
+    if(msg==WM_HSCROLL){SCROLLINFO si={.cbSize=sizeof si,.fMask=SIF_ALL};GetScrollInfo(w,SB_HORZ,&si);int pos=si.nPos;switch(LOWORD(wp)){case SB_LINELEFT:pos--;break;case SB_LINERIGHT:pos++;break;case SB_PAGELEFT:pos-=(int)si.nPage;break;case SB_PAGERIGHT:pos+=(int)si.nPage;break;case SB_THUMBTRACK:pos=si.nTrackPos;break;}si.fMask=SIF_POS;si.nPos=pos;SetScrollInfo(w,SB_HORZ,&si,TRUE);InvalidateRect(w,NULL,FALSE);return 0;}
+    if(msg==WM_VSCROLL){App *a=(App *)GetWindowLongPtrA(GetParent(w),GWLP_USERDATA);int delta=a&&a->timing_view&&a->sim&&sim_snapshot(a->sim)->mode==MODE_IN_ORDER?1:40;SCROLLINFO si={.cbSize=sizeof si,.fMask=SIF_ALL};GetScrollInfo(w,SB_VERT,&si);int pos=si.nPos;switch(LOWORD(wp)){case SB_LINEUP:pos-=delta;break;case SB_LINEDOWN:pos+=delta;break;case SB_PAGEUP:pos-=(int)si.nPage;break;case SB_PAGEDOWN:pos+=(int)si.nPage;break;case SB_THUMBTRACK:pos=si.nTrackPos;break;}SetScrollPos(w,SB_VERT,pos,TRUE);InvalidateRect(w,NULL,FALSE);return 0;}
+    if(msg==WM_MOUSEWHEEL){App *a=(App *)GetWindowLongPtrA(GetParent(w),GWLP_USERDATA);int delta=GET_WHEEL_DELTA_WPARAM(wp);if(a&&a->timing_view&&a->sim&&sim_snapshot(a->sim)->mode==MODE_IN_ORDER)delta=3*delta/WHEEL_DELTA;int pos=GetScrollPos(w,SB_VERT)-delta;SetScrollPos(w,SB_VERT,pos,TRUE);InvalidateRect(w,NULL,FALSE);return 0;}
     if(msg!=WM_PAINT)return DefWindowProcA(w,msg,wp,lp);
     PAINTSTRUCT ps;HDC dc=BeginPaint(w,&ps);RECT r;GetClientRect(w,&r);HBRUSH bg=CreateSolidBrush(BG);FillRect(dc,&r,bg);DeleteObject(bg);
     App *app=(App *)GetWindowLongPtrA(GetParent(w),GWLP_USERDATA);
     int width=r.right<760?760:r.right;int col=(width-48)/2;char t[256],val[48];
     if(!app||!app->sim){label(dc,24,30,width-48,40,"Open an assembly file to begin",24,1,INK);EndPaint(w,&ps);return 0;}
     const CycleSnapshot *v=sim_snapshot(app->sim);
+    if(v->mode==MODE_IN_ORDER && app->timing_view){pipeline_timing(w,dc,r,app,v);EndPaint(w,&ps);return 0;}
     if(v->mode==MODE_IN_ORDER){regular_diagram(w,dc,r,app,v,width);EndPaint(w,&ps);return 0;}
     UnitKind units[]={BUFFER_STORE,BUFFER_LOAD,STATION_FP_ADD,STATION_FP_MUL,STATION_INT,STATION_BRANCH};
     int top=64, qh=264;
@@ -473,7 +491,7 @@ static void render(App *app)
     EnableWindow(app->step,!v->halted);EnableWindow(app->run,!v->halted);EnableWindow(app->reset,TRUE);
     if(app->timing_view)show_timing(app);
 }
-static void clear_stats(App *app){app->history_count=0;app->history_lost=false;app->hits=app->misses=0;app->counter=BR_STRONGLY_TAKEN;}
+static void clear_stats(App *app){for(size_t i=0;i<app->history_count;i++)free(app->history[i].cells);app->history_count=0;app->timing_last_cycle=0;app->timing_last_cols=0;app->history_lost=false;app->hits=app->misses=0;app->counter=BR_STRONGLY_TAKEN;}
 static bool load_program(HWND w,App *app,const char *path)
 {
     SimConfig c;SimInitialState initial;SimError e={0};
@@ -493,23 +511,55 @@ static void open_program(HWND w,App *app)
     char path[MAX_PATH]={0};OPENFILENAMEA d={.lStructSize=sizeof d,.hwndOwner=w,.lpstrFilter="Assembly and text files\0*.asm;*.txt\0All files\0*.*\0",.lpstrFile=path,.nMaxFile=MAX_PATH,.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR};
     if(GetOpenFileNameA(&d)) load_program(w,app,path);
 }
+static void set_timing_cell(App *app,Timing *t,Cycle cycle,unsigned char stage)
+{
+    if(cycle>=1000000)return;size_t c=(size_t)cycle;
+    if(c>=t->cell_cap){size_t n=c+64;unsigned char *a=realloc(t->cells,n);if(!a){app->history_lost=true;return;}memset(a+t->cell_cap,0,n-t->cell_cap);t->cells=a;t->cell_cap=n;}
+    t->cells[c]=stage;
+}
 static void record_timing(App *app,const CycleSnapshot *v)
 {
+    if(v->mode==MODE_IN_ORDER)for(size_t j=0;j<app->history_count;j++)if(app->history[j].memory_active)set_timing_cell(app,&app->history[j],v->cycle,4);
     for(size_t i=0;i<v->event_count;i++){
         const CycleEvent *e=&v->events[i]; if(!e->id)continue;
         Timing *t=NULL;
         for(size_t j=app->history_count;j>0;j--)if(app->history[j-1].id==e->id){t=&app->history[j-1];break;}
-        if(!t && (e->kind==EVENT_ISSUE||e->kind==EVENT_HELD)){
+        if(!t && (e->kind==EVENT_ISSUE||e->kind==EVENT_HELD||e->kind==EVENT_PIPE_IF)){
             if(app->history_count==app->history_capacity){size_t n=app->history_capacity?app->history_capacity*2:128;Timing *p=realloc(app->history,n*sizeof *p);if(!p){app->history_lost=true;continue;}app->history=p;app->history_capacity=n;}
             t=&app->history[app->history_count++];*t=(Timing){.id=e->id,.pc=e->pc,.issue=v->cycle};
         }
         if(!t)continue;
+        if(v->mode==MODE_IN_ORDER){
+            const Instruction *in=program_instruction_at(app->program,t->pc);
+            if(e->kind==EVENT_PIPE_MEM && in){const char *op=isa_opcode_name(in->opcode);if(op[0]=='L'||(op[0]=='S'&&op[1]!='U'))t->memory_active=true;}
+            if(e->kind==EVENT_CACHE_ACCESS||e->kind==EVENT_FLUSH||e->kind==EVENT_PIPE_WB)t->memory_active=false;
+            if(e->kind==EVENT_PIPE_ID&&in){
+                /* Reconstruct the producer selected by sources_ready: latest decoded writer, not yet written back. */
+                for(int k=0;k<2;k++){RegisterRef src=in->src[k];if(src.bank==REG_NONE||(src.bank==REG_INT&&src.index==0))continue;
+                    for(size_t j=app->history_count;j>0;j--){Timing *a=&app->history[j-1];if(a->id>=t->id||!a->decoded||a->flushed)continue;const Instruction *producer=program_instruction_at(app->program,a->pc);if(!producer||producer->dst.bank!=src.bank||producer->dst.index!=src.index)continue;if(!a->write)t->forwarded=v->cycle;break;}
+                }t->decoded=v->cycle;
+            }
+            unsigned char stage=0;
+            switch(e->kind){
+            case EVENT_PIPE_IF:stage=1;break;case EVENT_PIPE_ID:stage=2;break;
+            case EVENT_PIPE_EX:stage=3;break;case EVENT_PIPE_MEM:stage=4;break;
+            case EVENT_PIPE_WB:stage=5;break;case EVENT_ISSUE_STALL:stage=6;break;case EVENT_MEMORY_WAIT:stage=8;break;
+            case EVENT_FLUSH:stage=7;break;default:break;}
+            if(stage && v->cycle<1000000){size_t c=(size_t)v->cycle;
+                if(c>=t->cell_cap){size_t n=c+64;unsigned char *a=realloc(t->cells,n);if(a){memset(a+t->cell_cap,0,n-t->cell_cap);t->cells=a;t->cell_cap=n;}else app->history_lost=true;}
+                if(c<t->cell_cap)t->cells[c]=stage;
+            }
+        }
         switch(e->kind){case EVENT_EXEC_START:if(!t->start)t->start=v->cycle;break;case EVENT_EXEC_COMPLETE:t->end=v->cycle;break;case EVENT_CDB_WRITE:case EVENT_STORE_COMMIT:case EVENT_BRANCH_RESOLVE:t->write=v->cycle;break;case EVENT_FLUSH:t->flushed=true;break;default:break;}
     }
 }
 static void cycle_text(Cycle c,char *out,size_t n){if(c)snprintf(out,n,"%" PRIu64,c);else snprintf(out,n,"-");}
 static void show_timing(App *app)
 {
+    if(app->sim && sim_snapshot(app->sim)->mode==MODE_IN_ORDER){
+        app->timing_view=true;app->graphical=false;ShowWindow(app->output,SW_HIDE);ShowWindow(app->diagram,SW_SHOW);ShowScrollBar(app->diagram,SB_HORZ,TRUE);SetWindowTextA(app->toggle,"Architecture");InvalidateRect(app->diagram,NULL,TRUE);return;
+    }
+    ShowScrollBar(app->diagram,SB_HORZ,FALSE);
     size_t cap=262144,used=0;char *text=calloc(cap,1);if(!text)return;
     append(text,cap,&used,"INSTRUCTION TIMING HISTORY\r\n%s\r\n",app->history_lost?"Warning: some history could not be allocated.":"");
     append(text,cap,&used,"%-8s %-36s %-8s %-8s %-8s %-8s %s\r\n","ID","Instruction","Issue","Start","End","Finish","Status");
@@ -544,14 +594,14 @@ static LRESULT CALLBACK window_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp)
         app->mode=CreateWindowA("COMBOBOX","",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST,526,8,180,150,w,(HMENU)(INT_PTR)UI_MODE,NULL,NULL);
         SendMessageA(app->mode,WM_SETFONT,(WPARAM)GetStockObject(DEFAULT_GUI_FONT),TRUE);SendMessageA(app->mode,CB_ADDSTRING,0,(LPARAM)"Tomasulo");SendMessageA(app->mode,CB_ADDSTRING,0,(LPARAM)"Regular Pipeline");SendMessageA(app->mode,CB_SETCURSEL,0,0);
         app->settings=edit(w,false);app->output=edit(w,true);if(!open||!apply||!app->step||!app->reset||!app->run||!app->mode||!app->settings||!app->output)return -1;
-        app->diagram=CreateWindowA("TomasuloDiagram","",WS_CHILD|WS_VISIBLE|WS_VSCROLL,0,0,1,1,w,NULL,NULL,NULL);
-        app->toggle=button(w,"Details",UI_VIEW,714,100);app->settings_button=button(w,"Hide settings",UI_SETTINGS,822,110);app->timing_button=button(w,"Timing",UI_TIMING,940,90);app->header=CreateWindowA("STATIC","",WS_CHILD|WS_VISIBLE|SS_LEFT,8,44,100,48,w,NULL,NULL,NULL);SendMessageA(app->header,WM_SETFONT,(WPARAM)GetStockObject(DEFAULT_GUI_FONT),TRUE);if(!app->diagram||!app->toggle)return -1;app->graphical=true;ShowWindow(app->output,SW_HIDE);
+        app->diagram=CreateWindowA("TomasuloDiagram","",WS_CHILD|WS_VISIBLE|WS_VSCROLL|WS_HSCROLL,0,0,1,1,w,NULL,NULL,NULL);
+        app->toggle=button(w,"Details",UI_VIEW,714,100);app->settings_button=button(w,"Hide settings",UI_SETTINGS,822,110);app->timing_button=button(w,"Timing",UI_TIMING,940,90);app->header=CreateWindowA("STATIC","",WS_CHILD|WS_VISIBLE|SS_LEFT,8,44,100,48,w,NULL,NULL,NULL);SendMessageA(app->header,WM_SETFONT,(WPARAM)GetStockObject(DEFAULT_GUI_FONT),TRUE);if(!app->diagram||!app->toggle)return -1;ShowScrollBar(app->diagram,SB_HORZ,FALSE);app->graphical=true;ShowWindow(app->output,SW_HIDE);
         default_settings(app);EnableWindow(app->step,FALSE);EnableWindow(app->reset,FALSE);EnableWindow(app->run,FALSE);render(app);return 0;}
     case WM_SIZE:if(app&&app->output){int width=LOWORD(lp),height=HIWORD(lp),left=width/4;if(left<220)left=220;if(left>340)left=340;if(app->settings_hidden)left=0;int x=left?left+16:8;MoveWindow(app->header,8,44,width>16?width-16:1,48,TRUE);MoveWindow(app->settings,8,96,left,height>104?height-104:1,TRUE);MoveWindow(app->output,x,96,width>x+8?width-x-8:1,height>104?height-104:1,TRUE);MoveWindow(app->diagram,x,96,width>x+8?width-x-8:1,height>104?height-104:1,TRUE);}return 0;
     case WM_COMMAND:if(!app)break;switch(LOWORD(wp)){
         case UI_SETTINGS:{RECT r;app->settings_hidden=!app->settings_hidden;ShowWindow(app->settings,app->settings_hidden?SW_HIDE:SW_SHOW);SetWindowTextA(app->settings_button,app->settings_hidden?"Show settings":"Hide settings");GetClientRect(w,&r);SendMessageA(w,WM_SIZE,0,MAKELPARAM(r.right,r.bottom));return 0;}
         case UI_TIMING:if(app->sim)show_timing(app);return 0;
-        case UI_VIEW:app->timing_view=false;app->graphical=!app->graphical;ShowWindow(app->diagram,app->graphical?SW_SHOW:SW_HIDE);ShowWindow(app->output,app->graphical?SW_HIDE:SW_SHOW);SetWindowTextA(app->toggle,app->graphical?"Details":"Architecture");render(app);return 0;
+        case UI_VIEW:ShowScrollBar(app->diagram,SB_HORZ,FALSE);app->timing_view=false;app->graphical=!app->graphical;ShowWindow(app->diagram,app->graphical?SW_SHOW:SW_HIDE);ShowWindow(app->output,app->graphical?SW_HIDE:SW_SHOW);SetWindowTextA(app->toggle,app->graphical?"Details":"Architecture");render(app);return 0;
         case UI_OPEN:open_program(w,app);return 0;
         case UI_APPLY:if(app->path[0])load_program(w,app,app->path);else open_program(w,app);return 0;
         case UI_MODE:if(HIWORD(wp)==CBN_SELCHANGE&&app->path[0]&&!load_program(w,app,app->path))SendMessageA(app->mode,CB_SETCURSEL,app->config.mode==MODE_IN_ORDER?1:0,0);return 0;
@@ -572,5 +622,5 @@ int WINAPI WinMain(HINSTANCE instance,HINSTANCE previous,LPSTR command_line,int 
     WNDCLASSA diagram_class={.lpfnWndProc=diagram_proc,.hInstance=instance,.hCursor=LoadCursor(NULL,IDC_ARROW),.lpszClassName="TomasuloDiagram"};
     if(!RegisterClassA(&diagram_class))return 1;
     App app={0};HWND w=CreateWindowA(name,"Tomasulo and Regular Pipeline Simulator",WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,1200,800,NULL,NULL,instance,&app);if(!w)return 1;
-    ShowWindow(w,SW_SHOWMAXIMIZED);MSG msg;BOOL status;while((status=GetMessageA(&msg,NULL,0,0))>0){TranslateMessage(&msg);DispatchMessageA(&msg);}free(app.history);sim_destroy(app.sim);program_destroy(app.program);return status<0?1:(int)msg.wParam;
+    ShowWindow(w,SW_SHOWMAXIMIZED);MSG msg;BOOL status;while((status=GetMessageA(&msg,NULL,0,0))>0){TranslateMessage(&msg);DispatchMessageA(&msg);}clear_stats(&app);free(app.history);sim_destroy(app.sim);program_destroy(app.program);return status<0?1:(int)msg.wParam;
 }

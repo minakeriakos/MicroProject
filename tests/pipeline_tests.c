@@ -40,15 +40,10 @@ static int check_raw_timing(const char *path)
     SimState *sim = make(path, MODE_IN_ORDER, &error);
     CHECK(sim != NULL);
     CHECK(sim_step(sim, &error) == SIM_ADVANCED);               /* c1 issue I1 */
+    CHECK(sim_step(sim, &error) == SIM_ADVANCED); /* ID I1, IF I2 */
     CHECK(sim_snapshot(sim)->integer[1].producer == 1);
-    CHECK(sim_step(sim, &error) == SIM_ADVANCED);               /* c2 exec I1, I2 stalled */
-    const CycleSnapshot *v = sim_snapshot(sim);
-    bool stalled = false;
-    for (size_t i = 0; i < v->event_count; ++i)
-        stalled |= v->events[i].kind == EVENT_ISSUE_STALL;   /* NO_SLOT today (1 int slot); OPERAND once P2 allows more */
-    CHECK(stalled);
     CHECK(run(sim, &error) == 0);
-    CHECK(sim_snapshot(sim)->cycle == 5);
+    CHECK(sim_snapshot(sim)->cycle == 6);
     CHECK(ireg(sim, 1) == 15 && ireg(sim, 2) == 12);
     sim_destroy(sim);
     return 0;

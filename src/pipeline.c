@@ -3,31 +3,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-/*
- * P5: regular (in-order) pipeline.
- *
- * Policy (confirm exact counts with the TA before freezing tests):
- *  - Issue: one instruction per cycle, strictly in program order. The head
- *    stalls (and blocks everything younger) when
- *      * a source register still has a producer (RAW)           -> STALL_OPERAND
- *      * the unit class is full                                 -> STALL_NO_SLOT
- *      * a branch is unresolved (no prediction in this mode)    -> STALL_UNRESOLVED_BRANCH
- *    Issue sees write-backs of the same cycle. Operands are read at issue.
- *  - Execute: starts in program order only (an entry never starts before all
- *    older entries have started). Issued in C -> earliest start C+1.
- *    Latency N started at C executes C..C+N-1 and is ready for write-back at C+N.
- *  - Memory: one transaction at a time, in order, so address clashes cannot
- *    reorder anything. A busy port stalls the entry (STALL_MEMORY_PORT).
- *  - Write-back: one entry per cycle, oldest first (in-order). Stores and
- *    branches retire in order without a register write.
- *  - Branch: resolved when execution finishes; issue resumes the next cycle at
- *    the correct PC. Nothing wrong-path is ever issued, so no flush is needed.
- *
- * Phase order per cycle mirrors the Tomasulo contract:
- *   1 poll memory + write back, 2 execute, 3 issue.
- */
-
-typedef enum { P_WAITING, P_EXECUTING, P_MEMORY, P_DONE } PipePhase;
+/* Single-issue pipeline: fetch, decode, execute, memory, writeback.
+ * Execution results forward to decode; retirement remains in order. */
+typedef enum { P_FETCH, P_WAITING, P_EXECUTING, P_MEM_READY, P_MEMORY, P_DONE } PipePhase;
 
 typedef struct {
     UnitKind unit;
@@ -41,6 +19,7 @@ typedef struct {
     bool has_result;
     bool is_branch;
     bool branch_taken;
+    BranchPrediction prediction;
 } PipeEntry;
 
 struct PipelineState {
@@ -48,6 +27,7 @@ struct PipelineState {
     size_t count;
     size_t capacity;
     bool branch_pending;
+    BranchCounter counter;
     Cycle resume_cycle;             /* Issue allowed from this cycle after a branch. */
     bool memory_busy;
 };
@@ -100,7 +80,7 @@ static void publish(SimState *sim, const struct PipelineState *p)
                 sim->slots[j].operand[0].value = e->operand[0];
                 sim->slots[j].operand[1].value = e->operand[1];
 
-                if (e->phase == P_WAITING)
+                if (e->phase == P_WAITING || e->phase == P_FETCH)
                     sim->slots[j].status = SLOT_WAITING;
 
                 else if (e->phase == P_DONE)
@@ -128,7 +108,6 @@ static UnitKind unit_of(Opcode op)
     }
 }
 
-static bool is_load(Opcode op) { return unit_of(op) == BUFFER_LOAD; }
 static bool is_store(Opcode op) { return unit_of(op) == BUFFER_STORE; }
 static bool is_branch(Opcode op) { return unit_of(op) == STATION_BRANCH; }
 
@@ -144,13 +123,6 @@ static RegisterView *reg_view(SimState *sim, RegisterRef ref)
     return NULL;
 }
 
-static size_t count_unit(const struct PipelineState *p, UnitKind unit)
-{
-    size_t n = 0;
-    for (size_t i = 0; i < p->count; ++i) n += p->entries[i].unit == unit;
-    return n;
-}
-
 static struct PipelineState *state_create(SimState *sim)
 {
     struct PipelineState *p = calloc(1, sizeof *p);
@@ -160,6 +132,7 @@ static struct PipelineState *state_create(SimState *sim)
     if (p) p->entries = calloc(cap, sizeof *p->entries);
     if (!p || !p->entries) { free(p); return NULL; }
     p->capacity = cap;
+    p->counter = BR_STRONGLY_TAKEN;
     return p;
 }
 
@@ -185,6 +158,7 @@ static bool poll_memory(SimState *sim, struct PipelineState *p, SimError *error)
         PipeEntry *e = &p->entries[i];
         if (e->id != done.id) continue;
         e->phase = P_DONE;
+        e->eligible = sim->snapshot.cycle + 1;
         if (done.kind == MEM_LOAD) { e->result = done.load_value; e->has_result = true; }
         emit(sim, EVENT_CACHE_ACCESS, e->id, e->pc, STALL_NONE);
         if (sim->events[sim->snapshot.event_count - 1].id == e->id) {
@@ -199,7 +173,7 @@ static bool poll_memory(SimState *sim, struct PipelineState *p, SimError *error)
 
 static void write_back(SimState *sim, struct PipelineState *p)
 {
-    if (p->count == 0 || p->entries[0].phase != P_DONE) return;
+    if (p->count == 0 || p->entries[0].phase != P_DONE || p->entries[0].eligible > sim->snapshot.cycle) return;
     PipeEntry e = p->entries[0];
     const Instruction *ins = &sim->program[e.pc];
     if (e.has_result) {
@@ -211,6 +185,7 @@ static void write_back(SimState *sim, struct PipelineState *p)
         sim_event(sim, (CycleEvent){.kind = EVENT_CDB_WRITE, .id = e.id, .pc = e.pc,
             .detail.writeback = {.value = e.result}});
     }
+    emit(sim, EVENT_PIPE_WB, e.id, e.pc, STALL_NONE);
     memmove(p->entries, p->entries + 1, (p->count - 1) * sizeof *p->entries);
     --p->count;
 }
@@ -243,7 +218,7 @@ static bool start_memory(SimState *sim, struct PipelineState *p, PipeEntry *e, S
     }
     p->memory_busy = true;
     e->phase = P_MEMORY;
-    emit(sim, EVENT_EXEC_START, e->id, e->pc, STALL_NONE);
+    emit(sim, EVENT_PIPE_MEM, e->id, e->pc, STALL_NONE);
     return true;
 }
 
@@ -253,18 +228,25 @@ static bool finish_execution(SimState *sim, PipeEntry *e, SimError *error)
     if (e->is_branch) {
         if (!isa_branch_taken(ins, e->operand[0], e->operand[1], &e->branch_taken, error)) return false;
         struct PipelineState *p = sim->pipeline;
-        sim->next_issue_pc = e->branch_taken ? ins->target : e->pc + 1;
+        BranchResolution r = branch_resolve(p->counter, &e->prediction, e->branch_taken);
+        p->counter = r.updated_counter;
         p->branch_pending = false;
-        p->resume_cycle = sim->snapshot.cycle + 1;
-        emit(sim, EVENT_BRANCH_RESOLVE, e->id, e->pc, STALL_NONE);
-        sim->events[sim->snapshot.event_count - 1].detail.resolution = (BranchResolution){
-            .branch_id = e->id, .correct_next = sim->next_issue_pc,
-            .actual_taken = e->branch_taken};
+        sim->snapshot.pending_branch = (BranchPrediction){0};
+        sim_event(sim, (CycleEvent){.kind=EVENT_BRANCH_RESOLVE,.id=e->id,.pc=e->pc,.detail.resolution=r});
+        if (r.mispredicted) {
+            size_t index = (size_t)(e - p->entries);
+            for (size_t j = index + 1; j < p->count; ++j)
+                emit(sim, EVENT_FLUSH, p->entries[j].id, p->entries[j].pc, STALL_NONE);
+            p->count = index + 1;
+            sim->next_issue_pc = r.correct_next;
+            p->resume_cycle = sim->snapshot.cycle + 1;
+        }
     } else if (unit_of(ins->opcode) != BUFFER_LOAD && unit_of(ins->opcode) != BUFFER_STORE) {
         if (!isa_alu(ins, e->operand[0], e->operand[1], &e->result, error)) return false;
         e->has_result = true;
     }
-    e->phase = P_DONE;
+    e->phase = P_MEM_READY;
+    e->eligible = sim->snapshot.cycle + 1;
     emit(sim, EVENT_EXEC_COMPLETE, e->id, e->pc, STALL_NONE);
     return true;
 }
@@ -272,74 +254,89 @@ static bool finish_execution(SimState *sim, PipeEntry *e, SimError *error)
 static bool execute(SimState *sim, struct PipelineState *p, SimError *error)
 {
     Cycle now = sim->snapshot.cycle;
-    bool older_started = true;
+    bool mem_used = false;
+    bool older_memory = false;
+    /* MEM is shared, and older memory operations cannot be bypassed. */
     for (size_t i = 0; i < p->count; ++i) {
         PipeEntry *e = &p->entries[i];
-        if (e->phase == P_EXECUTING) {
-            if (--e->left == 0 && !finish_execution(sim, e, error)) return false;
-        } else if (e->phase == P_WAITING) {
-            if (!older_started || e->eligible > now) {
-                older_started = false;      /* no younger bypass */
-                continue;
-            }
-            const Instruction *ins = &sim->program[e->pc];
-            if (is_load(ins->opcode) || is_store(ins->opcode)) {
-                if (!start_memory(sim, p, e, error)) return false;
-                if (e->phase == P_WAITING) older_started = false;
-            } else {
-                e->phase = P_EXECUTING;
-                e->left = sim->config.latency[ins->opcode];
-                emit(sim, EVENT_EXEC_START, e->id, e->pc, STALL_NONE);
-                if (--e->left == 0 && !finish_execution(sim, e, error)) return false;
-            }
+        bool memory_op = e->unit == BUFFER_LOAD || e->unit == BUFFER_STORE;
+        if (memory_op && e->phase != P_DONE) {
+            if (older_memory || p->memory_busy) { older_memory = true; continue; }
+            older_memory = true;
         }
-        /* An entry still waiting for memory or not yet started blocks younger starts. */
+        if (e->phase != P_MEM_READY || e->eligible > now) continue;
+        if (mem_used) { emit(sim, EVENT_MEMORY_WAIT,e->id,e->pc,STALL_MEMORY_PORT); continue; }
+        mem_used = true;
+        if (e->unit == BUFFER_LOAD || e->unit == BUFFER_STORE) {
+            if (!start_memory(sim,p,e,error)) return false;
+        } else {
+            emit(sim,EVENT_PIPE_MEM,e->id,e->pc,STALL_NONE);
+            e->phase=P_DONE; e->eligible=now+1;
+        }
+    }
+    for (size_t i=0;i<p->count;++i) {
+        PipeEntry *e=&p->entries[i];
+        if (e->phase==P_WAITING && e->eligible<=now) {
+            e->phase=P_EXECUTING;
+            e->left=sim->config.latency[sim->program[e->pc].opcode];
+            emit(sim,EVENT_EXEC_START,e->id,e->pc,STALL_NONE);
+        }
+        if(e->phase==P_EXECUTING) {
+            emit(sim,EVENT_PIPE_EX,e->id,e->pc,STALL_NONE);
+            if (--e->left==0 && !finish_execution(sim,e,error)) return false;
+        }
     }
     return true;
 }
 
-/* ---- phase 3: issue ---- */
-
-static bool sources_ready(SimState *sim, const Instruction *ins, Value out[2])
+static bool sources_ready(SimState *sim, struct PipelineState *p, const Instruction *ins, Value out[2])
 {
-    for (int i = 0; i < 2; ++i) {
-        RegisterView *r = reg_view(sim, ins->src[i]);
-        if (!r) { out[i] = (Value){0}; continue; }
-        if (r->producer != NO_INSTRUCTION_ID) return false;
-        out[i] = r->value;
+    for(int k=0;k<2;++k) {
+        RegisterView *r=reg_view(sim,ins->src[k]);
+        if(!r) {out[k]=(Value){0};continue;}
+        out[k]=r->value;
+        if(r->producer==NO_INSTRUCTION_ID) continue;
+        bool found=false;
+        for(size_t j=0;j<p->count;++j) {
+            PipeEntry *e=&p->entries[j];
+            if(e->id==r->producer && e->has_result) {out[k]=e->result;found=true;break;}
+        }
+        if(!found) return false;
     }
     return true;
 }
 
 static bool issue(SimState *sim, struct PipelineState *p, SimError *error)
 {
-    if (sim->next_issue_pc >= sim->program_count) return true;
-    Pc pc = sim->next_issue_pc;
-    const Instruction *ins = &sim->program[pc];
-    Cycle now = sim->snapshot.cycle;
-    StallReason stall = STALL_NONE;
-    Value operand[2];
-
-    if (p->branch_pending || now < p->resume_cycle) stall = STALL_UNRESOLVED_BRANCH;
-    else if (p->count >= p->capacity ||
-             count_unit(p, unit_of(ins->opcode)) >= sim->config.capacity[unit_of(ins->opcode)])
-        stall = STALL_NO_SLOT;
-    else if (!sources_ready(sim, ins, operand)) stall = STALL_OPERAND;
-
-    if (stall != STALL_NONE) {
-        emit(sim, EVENT_ISSUE_STALL, NO_INSTRUCTION_ID, pc, stall);
-        return true;
-    }
     (void)error;
-    PipeEntry *e = &p->entries[p->count++];
-    *e = (PipeEntry){.unit = unit_of(ins->opcode), .id = sim->next_id++, .pc = pc,
-        .phase = P_WAITING, .eligible = now + 1, .operand = {operand[0], operand[1]},
-        .is_branch = is_branch(ins->opcode)};
-    RegisterView *dst = reg_view(sim, ins->dst);
-    if (dst && !(ins->dst.bank == REG_INT && ins->dst.index == 0)) dst->producer = e->id;
-    if (e->is_branch) p->branch_pending = true;
-    ++sim->next_issue_pc;
-    emit(sim, EVENT_ISSUE, e->id, pc, STALL_NONE);
+    Cycle now=sim->snapshot.cycle;
+    for(size_t i=0;i<p->count;++i) {
+        PipeEntry *e=&p->entries[i];
+        if(e->phase!=P_FETCH) continue;
+        const Instruction *ins=&sim->program[e->pc];
+        StallReason stall=STALL_NONE;
+        if(p->branch_pending) stall=STALL_UNRESOLVED_BRANCH;
+        else if(!sources_ready(sim,p,ins,e->operand)) stall=STALL_OPERAND;
+        if(stall!=STALL_NONE) {emit(sim,EVENT_ISSUE_STALL,e->id,e->pc,stall);return true;}
+        e->phase=P_WAITING;e->eligible=now+1;
+        RegisterView *dst=reg_view(sim,ins->dst);
+        if(dst && !(ins->dst.bank==REG_INT && ins->dst.index==0)) dst->producer=e->id;
+        emit(sim,EVENT_PIPE_ID,e->id,e->pc,STALL_NONE);
+        if(e->is_branch) {
+            e->prediction=branch_predict(p->counter,e->id,e->pc,ins->target,e->pc+1);
+            p->branch_pending=true;sim->snapshot.pending_branch=e->prediction;
+            sim->next_issue_pc=e->prediction.predicted_next;
+            sim_event(sim,(CycleEvent){.kind=EVENT_BRANCH_PREDICT,.id=e->id,.pc=e->pc,.detail.prediction=e->prediction});
+        }
+        break;
+    }
+    if(now<p->resume_cycle || sim->next_issue_pc>=sim->program_count) return true;
+    if(p->count==p->capacity) {emit(sim,EVENT_ISSUE_STALL,0,sim->next_issue_pc,STALL_NO_SLOT);return true;}
+    Pc pc=sim->next_issue_pc++;
+    PipeEntry *e=&p->entries[p->count++];
+    *e=(PipeEntry){.unit=unit_of(sim->program[pc].opcode),.id=sim->next_id++,.pc=pc,.phase=P_FETCH,.is_branch=is_branch(sim->program[pc].opcode)};
+    emit(sim,EVENT_ISSUE,e->id,pc,STALL_NONE);
+    emit(sim,EVENT_PIPE_IF,e->id,pc,STALL_NONE);
     return true;
 }
 

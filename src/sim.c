@@ -51,11 +51,20 @@ static bool initialize_buffers(SimState *sim, const Program *program,
         }
         sim->slot_count += sim->config.capacity[unit];
     }
-    if (sim->slot_count > (SIZE_MAX - 4) / 4) {
+    if (sim->config.mode == MODE_IN_ORDER) {
+        /* Regular pipeline slots represent in-flight stages, not RS capacity. */
+        sim->slot_count = 0;
+        for (size_t u=0;u<UNIT_COUNT;++u) {
+            if (u==STATION_INT) sim->integer_start=sim->slot_count;
+            if (sim->config.capacity[u] < 16) sim->config.capacity[u]=16;
+            sim->slot_count+=sim->config.capacity[u];
+        }
+    }
+    if (sim->slot_count > (SIZE_MAX - 4) / 8) {
         sim_error(error, 0, "Event capacity overflow.");
         return false;
     }
-    sim->event_capacity = 4 * sim->slot_count + 4;
+    sim->event_capacity = 8 * sim->slot_count + 4;
     sim->slots = calloc(sim->slot_count, sizeof *sim->slots);
     sim->pending_results = calloc(sim->slot_count, sizeof *sim->pending_results);
     sim->eligible_cycle = calloc(sim->slot_count, sizeof *sim->eligible_cycle);

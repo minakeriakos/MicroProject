@@ -208,7 +208,8 @@ static void write_back(SimState *sim, struct PipelineState *p)
             dst->value = e.result;
             if (dst->producer == e.id) dst->producer = NO_INSTRUCTION_ID;
         }
-        emit(sim, EVENT_CDB_WRITE, e.id, e.pc, STALL_NONE);
+        sim_event(sim, (CycleEvent){.kind = EVENT_CDB_WRITE, .id = e.id, .pc = e.pc,
+            .detail.writeback = {.value = e.result}});
     }
     memmove(p->entries, p->entries + 1, (p->count - 1) * sizeof *p->entries);
     --p->count;

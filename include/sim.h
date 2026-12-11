@@ -80,6 +80,7 @@ typedef struct {
     StallReason stall;                 /* For ISSUE_STALL and MEMORY_WAIT. */
     union {
         struct { size_t hits, misses; } cache;
+        struct { Value value; UnitKind unit; size_t slot; bool station_known; } writeback;
         BranchPrediction prediction;
         BranchResolution resolution;
     } detail;

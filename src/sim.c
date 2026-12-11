@@ -30,7 +30,14 @@ static void refresh_snapshot(SimState *sim)
         sim->queue[i] = (QueueEntryView){.pc = pc, .instruction = sim->program[pc]};
     }
     sim->snapshot.queue_count = count;
+    if (sim->config.mode == MODE_IN_ORDER) 
+    {
+    sim->snapshot.next_fetch_pc = sim->next_issue_pc;
+    } 
+    else
+    {
     sim->snapshot.next_fetch_pc = sim->next_issue_pc + count;
+}
     for (size_t i = 0; i < sim->snapshot.cache_count; ++i) {
         memory_cache_line(sim->memory, i, &sim->cache[i]);
     }

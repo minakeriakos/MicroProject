@@ -449,10 +449,11 @@ static void render(App *app)
     A("File: %s\r\nCache hits: %zu | misses: %zu\r\n",app->path,app->hits,app->misses);
     A("Branch counter (last resolved / initial): %u%u\r\n",(app->counter>>1)&1,app->counter&1);
     if(v->pending_branch.id) A("Pending branch ID %" PRIu64 ": %s, next PC %zu\r\n",v->pending_branch.id,v->pending_branch.predicted_taken?"Taken":"Not taken",v->pending_branch.predicted_next);
+    if(v->mode==MODE_TOMASULO){
     A("\r\nINSTRUCTION QUEUE\r\n");
     for(size_t i=0;i<v->queue_count;i++){char ins[128];instruction_text(&v->queue[i].instruction,ins,sizeof ins);A("PC %-5zu %s\r\n",v->queue[i].pc,ins);}
     if(!v->queue_count) A("Empty\r\n");
-    A("\r\nRESERVATION STATIONS / BUFFERS (or pipeline slot view)\r\n");
+    A("\r\nRESERVATION STATIONS / BUFFERS\r\n");
     A("%-15s %-4s %-12s %-8s %-6s %-10s %-10s %-6s %-6s %-7s %s\r\n","Unit","Slot","Status","Op","ID","Vj","Vk","Qj","Qk","Left","Address");
     for(size_t i=0;i<v->slot_count;i++){
         const SlotView *s=&v->slots[i];char a[32],b[32],addr[32]="-",ins[128]="-",name[32],qj[32],qk[32];
@@ -465,6 +466,22 @@ static void render(App *app)
         A("%-15s %-4s %-12s %-8s %-6" PRIu64 " %-10s %-10s %-6s %-6s" " %-7" PRIu64 " %s\r\n",unit_name(s->unit),name,status_name(s->status),s->status==SLOT_FREE?"-":isa_opcode_name(s->opcode),s->id,a,b,qj,qk,s->execution_cycles_left,addr);
         if(s->status!=SLOT_FREE) A("    Instruction: %s\r\n",ins);
     }
+    } else {
+        A("\r\nNEXT FETCH PC: %zu\r\n",v->next_fetch_pc);
+        A("\r\nPIPELINE STAGES (current cycle)\r\n");
+        const char *stages[]={"", "IF", "ID", "EX", "MEM", "WB", "ID Stall", "Flushed", "MEM Wait"};
+        bool visible=false;
+        for(size_t i=0;i<app->history_count;i++){
+            const Timing *t=&app->history[i];
+            unsigned stage=v->cycle<t->cell_cap?t->cells[v->cycle]:0;
+            if(!stage || stage>=sizeof stages/sizeof stages[0]) continue;
+            const Instruction *in=program_instruction_at(app->program,t->pc);
+            char ins[128]="-";if(in)instruction_text(in,ins,sizeof ins);
+            A("%-12s | ID %" PRIu64 " | PC %zu | %s\r\n",stages[stage],t->id,t->pc,ins);
+            visible=true;
+        }
+        if(!visible) A("No stage activity reported this cycle.\r\n");
+    }
     char bus[256];bus_text(v,bus,sizeof bus);A("\r\nWRITEBACK: %s\r\n",bus);
     A("\r\nCYCLE EVENTS\r\n");
     for(size_t i=0;i<v->event_count;i++){
@@ -475,10 +492,17 @@ static void render(App *app)
         if(e->kind==EVENT_BRANCH_RESOLVE) {const BranchResolution *r=&e->detail.resolution;A(" | actual %s | %s | bits %u%u | next PC %zu",r->actual_taken?"Taken":"Not taken",r->mispredicted?"Mispredicted":"Correct",((unsigned)r->updated_counter>>1)&1,(unsigned)r->updated_counter&1,r->correct_next);}
         A("\r\n");
     }
+    if(v->mode==MODE_TOMASULO){
     A("\r\nINTEGER REGISTERS (value / producer)\r\n");
     for(size_t i=0;i<32;i++){char tag[48];tag_text(v,v->integer[i].producer,tag,sizeof tag);A("R%-2zu %20" PRId64 " / %-8s%s",i,(int64_t)v->integer[i].value.as.integer_bits,tag,i%2?"\r\n":"   ");}
     A("\r\nFP REGISTERS (value / producer)\r\n");
     for(size_t i=0;i<32;i++){char tag[48];tag_text(v,v->fp[i].producer,tag,sizeof tag);A("F%-2zu %20.8g / %-8s%s",i,v->fp[i].value.as.fp,tag,i%2?"\r\n":"   ");}
+    } else {
+        A("\r\nINTEGER REGISTERS\r\n");
+        for(size_t i=0;i<32;i++) A("R%-2zu %20" PRId64 "%s",i,(int64_t)v->integer[i].value.as.integer_bits,i%2?"\r\n":"   ");
+        A("\r\nFP REGISTERS\r\n");
+        for(size_t i=0;i<32;i++) A("F%-2zu %20.8g%s",i,v->fp[i].value.as.fp,i%2?"\r\n":"   ");
+    }
     A("\r\nCACHE | %zu lines | %zu bytes per block\r\n",v->cache_count,v->cache_block_bytes);
     for(size_t i=0;i<v->cache_count;i++){
         const CacheLineView *l=&v->cache[i];A("Line %zu | %s",i,l->valid?"Valid":"Invalid");

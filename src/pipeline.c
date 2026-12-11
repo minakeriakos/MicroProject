@@ -4,7 +4,7 @@
 #include <string.h>
 
 /* Single-issue pipeline: fetch, decode, execute, memory, writeback.
- * Execution results forward to decode; retirement remains in order. */
+ * Execution results forward to decode; writeback selects the oldest ready instruction. */
 typedef enum { P_FETCH, P_WAITING, P_EXECUTING, P_MEM_READY, P_MEMORY, P_DONE } PipePhase;
 
 typedef struct {
@@ -145,7 +145,7 @@ void pipeline_destroy(SimState *sim)
     }
 }
 
-/* ---- phase 1: memory completion and in-order write-back ---- */
+/* ---- phase 1: memory completion and ready-instruction write-back ---- */
 
 static bool poll_memory(SimState *sim, struct PipelineState *p, SimError *error)
 {
@@ -173,20 +173,30 @@ static bool poll_memory(SimState *sim, struct PipelineState *p, SimError *error)
 
 static void write_back(SimState *sim, struct PipelineState *p)
 {
-    if (p->count == 0 || p->entries[0].phase != P_DONE || p->entries[0].eligible > sim->snapshot.cycle) return;
-    PipeEntry e = p->entries[0];
+    size_t index = 0;
+    while (index < p->count) {
+        if (p->entries[index].phase == P_DONE &&
+            p->entries[index].eligible <= sim->snapshot.cycle)
+            break;
+        ++index;
+    }
+    if (index == p->count) return;
+    PipeEntry e = p->entries[index];
     const Instruction *ins = &sim->program[e.pc];
     if (e.has_result) {
         RegisterView *dst = reg_view(sim, ins->dst);
         if (dst && !(ins->dst.bank == REG_INT && ins->dst.index == 0)) {
-            dst->value = e.result;
-            if (dst->producer == e.id) dst->producer = NO_INSTRUCTION_ID;
+            if (dst->producer == e.id) {
+                dst->value = e.result;
+                dst->producer = NO_INSTRUCTION_ID;
+            }
         }
         sim_event(sim, (CycleEvent){.kind = EVENT_CDB_WRITE, .id = e.id, .pc = e.pc,
             .detail.writeback = {.value = e.result}});
     }
     emit(sim, EVENT_PIPE_WB, e.id, e.pc, STALL_NONE);
-    memmove(p->entries, p->entries + 1, (p->count - 1) * sizeof *p->entries);
+    memmove(p->entries + index, p->entries + index + 1,
+            (p->count - index - 1) * sizeof *p->entries);
     --p->count;
 }
 
@@ -254,9 +264,8 @@ static bool finish_execution(SimState *sim, PipeEntry *e, SimError *error)
 static bool execute(SimState *sim, struct PipelineState *p, SimError *error)
 {
     Cycle now = sim->snapshot.cycle;
-    bool mem_used = false;
     bool older_memory = false;
-    /* MEM is shared, and older memory operations cannot be bypassed. */
+    /* Only loads and stores use the memory port; preserve memory order. */
     for (size_t i = 0; i < p->count; ++i) {
         PipeEntry *e = &p->entries[i];
         bool memory_op = e->unit == BUFFER_LOAD || e->unit == BUFFER_STORE;
@@ -265,8 +274,6 @@ static bool execute(SimState *sim, struct PipelineState *p, SimError *error)
             older_memory = true;
         }
         if (e->phase != P_MEM_READY || e->eligible > now) continue;
-        if (mem_used) { emit(sim, EVENT_MEMORY_WAIT,e->id,e->pc,STALL_MEMORY_PORT); continue; }
-        mem_used = true;
         if (e->unit == BUFFER_LOAD || e->unit == BUFFER_STORE) {
             if (!start_memory(sim,p,e,error)) return false;
         } else {
@@ -314,12 +321,14 @@ static bool issue(SimState *sim, struct PipelineState *p, SimError *error)
         PipeEntry *e=&p->entries[i];
         if(e->phase!=P_FETCH) continue;
         const Instruction *ins=&sim->program[e->pc];
+        RegisterView *dst=reg_view(sim,ins->dst);
         StallReason stall=STALL_NONE;
         if(p->branch_pending) stall=STALL_UNRESOLVED_BRANCH;
+        else if(dst && !(ins->dst.bank==REG_INT && ins->dst.index==0) &&
+                dst->producer!=NO_INSTRUCTION_ID) stall=STALL_OPERAND; /* WAW */
         else if(!sources_ready(sim,p,ins,e->operand)) stall=STALL_OPERAND;
         if(stall!=STALL_NONE) {emit(sim,EVENT_ISSUE_STALL,e->id,e->pc,stall);return true;}
         e->phase=P_WAITING;e->eligible=now+1;
-        RegisterView *dst=reg_view(sim,ins->dst);
         if(dst && !(ins->dst.bank==REG_INT && ins->dst.index==0)) dst->producer=e->id;
         emit(sim,EVENT_PIPE_ID,e->id,e->pc,STALL_NONE);
         if(e->is_branch) {

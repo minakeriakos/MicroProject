@@ -1,0 +1,2 @@
+MUL.D F8, F4, F6
+ADD.D F8, F4, F6

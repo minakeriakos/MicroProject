@@ -265,7 +265,9 @@ static void broadcast_result(SimState *sim, size_t winner){
     }
 
     /* Record the broadcast. */
-    slot_event(sim, EVENT_CDB_WRITE, &sim->slots[winner]);
+    sim_event(sim, (CycleEvent){.kind = EVENT_CDB_WRITE, .id = id, .pc = pc,
+        .detail.writeback = { .value = result, .unit = sim->slots[winner].unit,
+            .slot = sim->slots[winner].slot, .station_known = true }});
 
     /* Keep the station's type and position when clearing it. */
     UnitKind unit = sim->slots[winner].unit;

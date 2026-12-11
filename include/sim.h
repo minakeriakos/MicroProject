@@ -65,7 +65,8 @@ typedef enum {
     EVENT_ISSUE, EVENT_HELD, EVENT_RELEASE, EVENT_ISSUE_STALL,
     EVENT_EXEC_START, EVENT_EXEC_COMPLETE, EVENT_CDB_WAIT, EVENT_CDB_WRITE,
     EVENT_MEMORY_WAIT, EVENT_CACHE_ACCESS, EVENT_STORE_COMMIT,
-    EVENT_BRANCH_PREDICT, EVENT_BRANCH_RESOLVE, EVENT_FLUSH
+    EVENT_BRANCH_PREDICT, EVENT_BRANCH_RESOLVE, EVENT_FLUSH,
+    EVENT_PIPE_IF, EVENT_PIPE_ID, EVENT_PIPE_EX, EVENT_PIPE_MEM, EVENT_PIPE_WB
 } CycleEventKind;
 
 typedef enum {
@@ -80,6 +81,7 @@ typedef struct {
     StallReason stall;                 /* For ISSUE_STALL and MEMORY_WAIT. */
     union {
         struct { size_t hits, misses; } cache;
+        struct { Value value; UnitKind unit; size_t slot; bool station_known; } writeback;
         BranchPrediction prediction;
         BranchResolution resolution;
     } detail;
